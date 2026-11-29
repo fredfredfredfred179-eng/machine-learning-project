@@ -14,3 +14,27 @@ typedef struct {
     int white_cnt;
 
 } game_t;
+
+void init_board(game_t *g)
+{
+    memset(g->board,0,sizeof(g->board));
+
+    g->board[3][3]=WHITE;
+    g->board[3][4]=BLACK;
+    g->board[4][3]=BLACK;
+    g->board[4][4]=WHITE;
+
+    g->black_cnt=2;
+    g->white_cnt=2;
+}
+
+int valid_move(
+    game_t *g,
+    int color,
+    int row,
+    int col);
+void apply_move(
+    game_t *g,
+    int color,
+    int row,
+    int col);

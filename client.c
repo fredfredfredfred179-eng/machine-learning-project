@@ -7,7 +7,7 @@
 #define WHITE 1
 #define EMPTY 0
 int confd;
-int curtutn=BLACK;
+int curtutn=WHITE;
 int board[8][8];
 int dx[8]={-1,-1,-1,0,0,1,1,1};
 int dy[8]={-1,0,1,-1,1,-1,0,1};
@@ -139,12 +139,19 @@ void input(){
     repeat:
     int row,col;
     //
-    scanf("%d %d",&row,&col);
+    #ifdef debug
+        printf("in input\n");
+    #endif
+    int rn=scanf("%d %d",&row,&col);
+    if(rn==EOF||rn==0) exit(0);
     //
     if(!valid_move(curtutn,row,col)){
         printf("invalid_move\n");
         goto repeat;
     }
+    #ifdef debug
+        printf("input valid\n");
+    #endif
     char buf[64]={0};
     sprintf(buf,"%d %d %d\n",2,row,col);
     writen(confd,buf,strlen(buf));
@@ -170,7 +177,7 @@ void input(){
 }
 void in_turn(){
     input();
-    curtutn=-curtutn;
+    //curtutn=-curtutn;
 }
 void not_turn(){
     ;
@@ -178,13 +185,17 @@ void not_turn(){
 int quit();
 void read_board(){
     char buf[64]={0};
-    
+    #ifdef debug
+        //int sv;
+        //sem_getvalue(&board_mux,&sv);
+        //printf("in read board,mux=%d\n",sv);
+    #endif
     sem_wait(&board_mux);
     for(int i=0;i<8;i++){
         readline(confd,buf,sizeof(buf)-1);
         char *win=buf;
         #ifdef debug
-            printf("recv:%s",buf);
+            //printf("recv:%s",buf);
         #endif
         for(int j=0;j<8;j++){
             sscanf(win,"%d",&board[i][j]);
@@ -192,6 +203,7 @@ void read_board(){
         }
     }
     sem_post(&board_mux);
+    curtutn=-curtutn;
 }
 void temp_output(){
     sem_wait(&board_mux);
@@ -201,12 +213,13 @@ void temp_output(){
         }
         printf("\n");
     }
+    sem_post(&board_mux);
 }
 int in_game(int bow){
     int plr=bow;
     board_init();
     while(1){
-        temp_output();
+        
         char buf[64]={0};
         readline(confd,buf,sizeof(buf)-1);
         #ifdef debug
@@ -214,6 +227,7 @@ int in_game(int bow){
         #endif
         if(!strcmp(buf,"BOARD\n")){
             read_board();
+            temp_output();
             ;
         }else if(!strcmp(buf,"3\n")){
             curtutn=-curtutn;

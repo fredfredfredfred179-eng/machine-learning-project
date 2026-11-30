@@ -2,441 +2,709 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <errno.h>
 #include <signal.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <mysql/mysql.h>
 
 #define EMPTY 0
 #define MARK_O 1
 #define MARK_X -1
+#define MAX_GAMES 64
+#define MAX_SPECTATORS 64
+#define BET_BLACK MARK_X
+#define BET_WHITE MARK_O
 
-char board[8][8];
-int dx[8]={-1,-1,-1,0,0,1,1,1};
-int dy[8]={-1,0,1,-1,1,-1,0,1};
-void send_ack(int fd,int code)
+#define ACK_OK 0
+#define ACK_BAD_REQUEST 5
+#define ACK_NOT_YOUR_TURN 6
+#define ACK_NO_COINS 7
+#define ACK_BET_CLOSED 8
+
+/* Client protocol after login:
+ * 10 0                 join player queue
+ * 10 1 <game_id>       watch a running game
+ * 2 <row> <col>        player move
+ * 6                     quit
+ * 20 <side> <amount>   spectator bet, side -1 black, 1 white
+ * Server messages:
+ * 11 <game_id> <black> <white>    game list item
+ * 12                              end of game list
+ * 13 <game_id> <black> <white>    spectator joined
+ * 21 <black_odds> <white_odds> <black_pool> <white_pool>
+ * 22 <payout> <coins>             bet settlement
+ * 24                              betting closed
+ */
+
+typedef struct {
+    int fd;
+    char username[64];
+} Player;
+
+typedef struct {
+    Player player;
+    int target;
+    int amount;
+    int payout;
+    int has_bet;
+} Spectator;
+
+typedef struct {
+    int game_id;
+    pid_t pid;
+    int ipc_fd;
+    char black[64];
+    char white[64];
+    int active;
+} ActiveGame;
+
+typedef struct {
+    int game_id;
+    Player black;
+    Player white;
+    Spectator spectators[MAX_SPECTATORS];
+    int spectator_count;
+    long long black_pool;
+    long long white_pool;
+    int betting_open;
+    char board[8][8];
+    int turn;
+    int pass_count;
+} Game;
+
+typedef struct {
+    char username[64];
+} IpcSpectatorInfo;
+
+static const int dx[8] = {-1,-1,-1,0,0,1,1,1};
+static const int dy[8] = {-1,0,1,-1,1,-1,0,1};
+static MYSQL *conn = NULL;
+
+static void db_close(void)
 {
-    char buf[64];
-
-    sprintf(buf,"9 %d\n",code);
-
-    Writen(fd,buf,strlen(buf));
+    if (conn != NULL) {
+        mysql_close(conn);
+        conn = NULL;
+    }
 }
 
-int handle_login(int fd, char *username)
+static int db_init(void)
 {
-    char buf[1024];
-
-    if(Readline(fd, buf, sizeof(buf)) <= 0)
-        return -1;
-
-    int cmd;
-
-    if(sscanf(buf, "%d %63s", &cmd, username) != 2)
-    {
-        send_ack(fd, 5);
+    db_close();
+    conn = mysql_init(NULL);
+    if (conn == NULL) return -1;
+    if (mysql_real_connect(conn, "localhost", "root", "123456",
+                           "othello", 0, NULL, 0) == NULL) {
+        fprintf(stderr, "mysql connect: %s\n", mysql_error(conn));
+        db_close();
         return -1;
     }
-
-    if(cmd != 0)
-    {
-        send_ack(fd, 5);
-        return -1;
-    }
-
-    printf("User Login: %s\n", username);
-
-    send_ack(fd, 0);
-
     return 0;
 }
-void init_board()
+
+static int safe_name(const char *s)
 {
-    memset(board,0,sizeof(board));
-
-    board[3][3]=MARK_O;
-    board[3][4]=MARK_X;
-    board[4][3]=MARK_X;
-    board[4][4]=MARK_O;
-}
-void broadcast_board(int p1, int p2)
-{
-    char buf[512];
-    int len = 0;
-
-    len += sprintf(buf + len, "BOARD\n");
-
-    for(int i = 0; i < 8; i++)
-    {
-        for(int j = 0; j < 8; j++)
-        {
-            len += sprintf(buf + len, "%d ",
-                           board[i][j]);
-        }
-        len += sprintf(buf + len, "\n");
+    size_t i, n = strlen(s);
+    if (n == 0 || n >= 64) return 0;
+    for (i = 0; i < n; ++i) {
+        if (!((s[i] >= 'a' && s[i] <= 'z') ||
+              (s[i] >= 'A' && s[i] <= 'Z') ||
+              (s[i] >= '0' && s[i] <= '9') || s[i] == '_')) return 0;
     }
-
-    Writen(p1, buf, len);
-    Writen(p2, buf, len);
+    return 1;
 }
-int valid_move(int turn,int r,int c)
+
+static int db_login(const char *username, const char *password)
 {
-    if(r<0||r>=8||c<0||c>=8)
-        return 0;
+    char eu[129], ep[129], sql[512];
+    MYSQL_RES *res;
+    int ok;
+    if (!safe_name(username) || strlen(password) >= 64) return 0;
+    mysql_real_escape_string(conn, eu, username, strlen(username));
+    mysql_real_escape_string(conn, ep, password, strlen(password));
+    snprintf(sql, sizeof(sql),
+             "SELECT 1 FROM players WHERE username='%s' AND password='%s' LIMIT 1",
+             eu, ep);
+    if (mysql_query(conn, sql) != 0) return 0;
+    res = mysql_store_result(conn);
+    if (res == NULL) return 0;
+    ok = mysql_num_rows(res) == 1;
+    mysql_free_result(res);
+    return ok;
+}
 
-    if(board[r][c]!=EMPTY)
-        return 0;
+static int db_get_coins(const char *username)
+{
+    char sql[256];
+    MYSQL_RES *res;
+    MYSQL_ROW row;
+    int coins = -1;
+    snprintf(sql, sizeof(sql), "SELECT coins FROM players WHERE username='%s'", username);
+    if (mysql_query(conn, sql) != 0) return -1;
+    res = mysql_store_result(conn);
+    if (res != NULL && (row = mysql_fetch_row(res)) != NULL) coins = atoi(row[0]);
+    if (res != NULL) mysql_free_result(res);
+    return coins;
+}
 
-    int opp=-turn;
+static int db_take_bet(int game_id, const char *bettor, int target, int amount)
+{
+    char sql[512];
+    const char *side = target == BET_BLACK ? "black" : "white";
+    if (mysql_query(conn, "START TRANSACTION") != 0) return -1;
+    snprintf(sql, sizeof(sql),
+             "UPDATE players SET coins=coins-%d WHERE username='%s' AND coins>=%d",
+             amount, bettor, amount);
+    if (mysql_query(conn, sql) != 0 || mysql_affected_rows(conn) != 1) {
+        mysql_query(conn, "ROLLBACK");
+        return -1;
+    }
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO bet_history(game_id,bettor,target,bet_amount,payout) "
+             "VALUES(%d,'%s','%s',%d,0)", game_id, bettor, side, amount);
+    if (mysql_query(conn, sql) != 0) {
+        mysql_query(conn, "ROLLBACK");
+        return -1;
+    }
+    if (mysql_query(conn, "COMMIT") != 0) {
+        mysql_query(conn, "ROLLBACK");
+        return -1;
+    }
+    return 0;
+}
 
-    for(int dir=0;dir<8;dir++)
-    {
-        int x=r+dx[dir];
-        int y=c+dy[dir];
+static int db_pay_bet(int game_id, const char *bettor, int payout)
+{
+    char sql[512];
+    if (mysql_query(conn, "START TRANSACTION") != 0) return -1;
+    snprintf(sql, sizeof(sql),
+             "UPDATE players SET coins=coins+%d WHERE username='%s'", payout, bettor);
+    if (mysql_query(conn, sql) != 0) goto fail;
+    snprintf(sql, sizeof(sql),
+             "UPDATE bet_history SET payout=%d WHERE game_id=%d AND bettor='%s'",
+             payout, game_id, bettor);
+    if (mysql_query(conn, sql) != 0) goto fail;
+    if (mysql_query(conn, "COMMIT") != 0) goto fail;
+    return 0;
+fail:
+    mysql_query(conn, "ROLLBACK");
+    return -1;
+}
 
-        int cnt=0;
+static void db_result(const char *winner, const char *loser)
+{
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "UPDATE players SET wins=wins+1,coins=coins+50 WHERE username='%s'", winner);
+    mysql_query(conn, sql);
+    snprintf(sql, sizeof(sql),
+             "UPDATE players SET losses=losses+1,coins=coins+10 WHERE username='%s'", loser);
+    mysql_query(conn, sql);
+}
 
-        while(x>=0&&x<8&&y>=0&&y<8 &&
-              board[x][y]==opp)
-        {
-            cnt++;
-            x+=dx[dir];
-            y+=dy[dir];
+static void send_ack(int fd, int code)
+{
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "9 %d\n", code);
+    Writen(fd, buf, (size_t)n);
+}
+
+static int handle_login(int fd, char *username)
+{
+    char buf[1024], password[64];
+    int cmd;
+    if (Readline(fd, buf, sizeof(buf)) <= 0) return -1;
+    if (sscanf(buf, "%d %63s %63s", &cmd, username, password) != 3 || cmd != 0) {
+        send_ack(fd, ACK_BAD_REQUEST);
+        return -1;
+    }
+    if (!db_login(username, password)) {
+        send_ack(fd, ACK_BAD_REQUEST);
+        return -1;
+    }
+    send_ack(fd, ACK_OK);
+    return 0;
+}
+
+/* Pass an accepted TCP descriptor from parent to a game child. */
+static int send_fd_with_user(int sock, int fd, const char *username)
+{
+    struct msghdr msg;
+    struct iovec iov;
+    IpcSpectatorInfo info;
+    char control[CMSG_SPACE(sizeof(int))];
+    struct cmsghdr *cmsg;
+    memset(&msg, 0, sizeof(msg));
+    memset(control, 0, sizeof(control));
+    memset(&info, 0, sizeof(info));
+    snprintf(info.username, sizeof(info.username), "%s", username);
+    iov.iov_base = &info;
+    iov.iov_len = sizeof(info);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
+    return sendmsg(sock, &msg, 0);
+}
+
+static int recv_fd_with_user(int sock, Player *player)
+{
+    struct msghdr msg;
+    struct iovec iov;
+    IpcSpectatorInfo info;
+    char control[CMSG_SPACE(sizeof(int))];
+    struct cmsghdr *cmsg;
+    int fd = -1;
+    memset(&msg, 0, sizeof(msg));
+    memset(&info, 0, sizeof(info));
+    iov.iov_base = &info;
+    iov.iov_len = sizeof(info);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    if (recvmsg(sock, &msg, 0) <= 0) return -1;
+    cmsg = CMSG_FIRSTHDR(&msg);
+    if (cmsg == NULL || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
+        return -1;
+    memcpy(&fd, CMSG_DATA(cmsg), sizeof(int));
+    player->fd = fd;
+    snprintf(player->username, sizeof(player->username), "%s", info.username);
+    return 0;
+}
+
+static void init_game(Game *g, int id, Player black, Player white)
+{
+    memset(g, 0, sizeof(*g));
+    g->game_id = id;
+    g->black = black;
+    g->white = white;
+    g->betting_open = 1;
+    g->turn = MARK_X;
+    g->board[3][3] = MARK_O;
+    g->board[3][4] = MARK_X;
+    g->board[4][3] = MARK_X;
+    g->board[4][4] = MARK_O;
+}
+
+static int valid_move(Game *g, int turn, int r, int c)
+{
+    int dir;
+    if (r < 0 || r >= 8 || c < 0 || c >= 8 || g->board[r][c] != EMPTY) return 0;
+    for (dir = 0; dir < 8; ++dir) {
+        int x = r + dx[dir], y = c + dy[dir], cnt = 0;
+        while (x >= 0 && x < 8 && y >= 0 && y < 8 && g->board[x][y] == -turn) {
+            ++cnt; x += dx[dir]; y += dy[dir];
         }
-
-        if(cnt>0 &&
-           x>=0&&x<8&&y>=0&&y<8 &&
-           board[x][y]==turn)
+        if (cnt > 0 && x >= 0 && x < 8 && y >= 0 && y < 8 && g->board[x][y] == turn)
             return 1;
     }
-
     return 0;
 }
 
-int can_move(int turn)
+static int can_move(Game *g, int turn)
 {
-    for(int i=0;i<8;i++)
-    {
-        for(int j=0;j<8;j++)
-        {
-            if(valid_move(turn,i,j))
-                return 1;
-        }
-    }
-
+    int r, c;
+    for (r = 0; r < 8; ++r)
+        for (c = 0; c < 8; ++c)
+            if (valid_move(g, turn, r, c)) return 1;
     return 0;
 }
 
-void flip_disk(int turn,int r,int c)
+static void flip_disk(Game *g, int turn, int r, int c)
 {
-    int opp=-turn;
-
-    board[r][c]=turn;
-
-    for(int dir=0;dir<8;dir++)
-    {
-        int x=r+dx[dir];
-        int y=c+dy[dir];
-
-        int cnt=0;
-
-        while(x>=0&&x<8&&y>=0&&y<8 &&
-              board[x][y]==opp)
-        {
-            cnt++;
-            x+=dx[dir];
-            y+=dy[dir];
+    int dir;
+    g->board[r][c] = (char)turn;
+    for (dir = 0; dir < 8; ++dir) {
+        int x = r + dx[dir], y = c + dy[dir], cnt = 0;
+        while (x >= 0 && x < 8 && y >= 0 && y < 8 && g->board[x][y] == -turn) {
+            ++cnt; x += dx[dir]; y += dy[dir];
         }
-
-        if(cnt>0 &&
-           x>=0&&x<8&&y>=0&&y<8 &&
-           board[x][y]==turn)
-        {
-            x=r+dx[dir];
-            y=c+dy[dir];
-
-            while(board[x][y]==opp)
-            {
-                board[x][y]=turn;
-
-                x+=dx[dir];
-                y+=dy[dir];
+        if (cnt > 0 && x >= 0 && x < 8 && y >= 0 && y < 8 && g->board[x][y] == turn) {
+            x = r + dx[dir]; y = c + dy[dir];
+            while (g->board[x][y] == -turn) {
+                g->board[x][y] = (char)turn;
+                x += dx[dir]; y += dy[dir];
             }
         }
     }
 }
 
-void send_pass(int fd)
+static void count_piece(Game *g, int *black, int *white)
 {
-    Writen(fd,"3\n",2);
+    int r, c;
+    *black = *white = 0;
+    for (r = 0; r < 8; ++r)
+        for (c = 0; c < 8; ++c) {
+            if (g->board[r][c] == MARK_X) ++*black;
+            else if (g->board[r][c] == MARK_O) ++*white;
+        }
 }
 
-void count_piece(int *black,int *white)
+static void send_board_one(Game *g, int fd)
 {
-    *black=0;
-    *white=0;
+    char buf[512];
+    int len = 0, r, c;
+    len += snprintf(buf + len, sizeof(buf) - (size_t)len, "BOARD %d\n", g->game_id);
+    for (r = 0; r < 8; ++r) {
+        for (c = 0; c < 8; ++c)
+            len += snprintf(buf + len, sizeof(buf) - (size_t)len, "%d ", g->board[r][c]);
+        len += snprintf(buf + len, sizeof(buf) - (size_t)len, "\n");
+    }
+    Writen(fd, buf, (size_t)len);
+}
 
-    for(int i=0;i<8;i++)
-    {
-        for(int j=0;j<8;j++)
-        {
-            if(board[i][j]==MARK_X)
-                (*black)++;
+static void broadcast_board(Game *g)
+{
+    int i;
+    send_board_one(g, g->black.fd);
+    send_board_one(g, g->white.fd);
+    for (i = 0; i < g->spectator_count; ++i)
+        if (g->spectators[i].player.fd >= 0) send_board_one(g, g->spectators[i].player.fd);
+}
 
-            else if(board[i][j]==MARK_O)
-                (*white)++;
-        }
+static double odds(Game *g, int target)
+{
+    long long total = g->black_pool + g->white_pool;
+    long long pool = target == BET_BLACK ? g->black_pool : g->white_pool;
+    return pool == 0 ? 0.0 : (double)total / (double)pool;
+}
+
+static void send_odds(Game *g, int fd)
+{
+    char buf[160];
+    int n = snprintf(buf, sizeof(buf), "21 %.2f %.2f %lld %lld\n",
+                     odds(g, BET_BLACK), odds(g, BET_WHITE),
+                     g->black_pool, g->white_pool);
+    Writen(fd, buf, (size_t)n);
+}
+
+static void broadcast_odds(Game *g)
+{
+    int i;
+    for (i = 0; i < g->spectator_count; ++i)
+        if (g->spectators[i].player.fd >= 0) send_odds(g, g->spectators[i].player.fd);
+}
+
+static int add_spectator(Game *g, Player p)
+{
+    Spectator *s;
+    char msg[256];
+    int n;
+    if (g->spectator_count >= MAX_SPECTATORS) return -1;
+    s = &g->spectators[g->spectator_count++];
+    memset(s, 0, sizeof(*s));
+    s->player = p;
+    n = snprintf(msg, sizeof(msg), "13 %d %s %s\n",
+                 g->game_id, g->black.username, g->white.username);
+    Writen(p.fd, msg, (size_t)n);
+    send_board_one(g, p.fd);
+    send_odds(g, p.fd);
+    return 0;
+}
+
+static void close_spectator(Game *g, int index)
+{
+    close(g->spectators[index].player.fd);
+    g->spectators[index].player.fd = -1;
+}
+
+static void handle_bet(Game *g, int index, const char *line)
+{
+    Spectator *s = &g->spectators[index];
+    int cmd, target, amount;
+    if (sscanf(line, "%d %d %d", &cmd, &target, &amount) != 3 || cmd != 20 ||
+        (target != BET_BLACK && target != BET_WHITE) || amount <= 0 || s->has_bet) {
+        send_ack(s->player.fd, ACK_BAD_REQUEST);
+        return;
+    }
+    if (!g->betting_open) {
+        send_ack(s->player.fd, ACK_BET_CLOSED);
+        return;
+    }
+    if (db_take_bet(g->game_id, s->player.username, target, amount) != 0) {
+        send_ack(s->player.fd, ACK_NO_COINS);
+        return;
+    }
+    s->target = target;
+    s->amount = amount;
+    s->has_bet = 1;
+    if (target == BET_BLACK) g->black_pool += amount;
+    else g->white_pool += amount;
+    send_ack(s->player.fd, ACK_OK);
+    broadcast_odds(g);
+}
+
+static void settle_bets(Game *g, int winner)
+{
+    int i;
+    long long total = g->black_pool + g->white_pool;
+    long long winner_pool = winner == BET_BLACK ? g->black_pool : g->white_pool;
+    for (i = 0; i < g->spectator_count; ++i) {
+        Spectator *s = &g->spectators[i];
+        char msg[128];
+        int coins, n;
+        if (s->player.fd < 0 || !s->has_bet) continue;
+        if (winner == 0) s->payout = s->amount;
+        else if (s->target == winner && winner_pool > 0)
+            s->payout = (int)(((long long)s->amount * total) / winner_pool);
+        else s->payout = 0;
+        if (s->payout > 0) db_pay_bet(g->game_id, s->player.username, s->payout);
+        coins = db_get_coins(s->player.username);
+        n = snprintf(msg, sizeof(msg), "22 %d %d\n", s->payout, coins);
+        Writen(s->player.fd, msg, (size_t)n);
     }
 }
 
-void send_game_over(int fd,
-                    int black,
-                    int white)
+static int process_player_line(Game *g, Player *current, const char *line)
 {
-    char buf[64];
-
-    sprintf(buf,
-            "7 %d %d\n",
-            black,
-            white);
-
-    Writen(fd,
-           buf,
-           strlen(buf));
+    int cmd, r, c;
+    if (sscanf(line, "%d", &cmd) != 1) return 0;
+    if (cmd == 6) return -1;
+    if (cmd != 2 || sscanf(line, "%d %d %d", &cmd, &r, &c) != 3) {
+        send_ack(current->fd, ACK_BAD_REQUEST);
+        return 0;
+    }
+    if (!valid_move(g, g->turn, r, c)) {
+        send_ack(current->fd, ACK_BAD_REQUEST);
+        return 0;
+    }
+    flip_disk(g, g->turn, r, c);
+    send_ack(current->fd, ACK_OK);
+    broadcast_board(g);
+    g->turn = -g->turn;
+    g->pass_count = 0;
+    return 0;
 }
 
-int handle_move(
-    int current_fd,
-    int opponent_fd,
-    int turn
-)
+static void game_process(int ipc_fd, int game_id, Player p1, Player p2)
 {
-    char buf[1024];
-
-    while(1)
+    Game g;
+    int running = 1;
+    init_game(&g, game_id, p1, p2);
+    db_init(); 
     {
-        if(Readline(current_fd,buf,sizeof(buf)) <= 0)
-            return -1;
+        char msg[128];
+        int n = snprintf(msg, sizeof(msg), "START %d %d\n", MARK_X, game_id);
+        Writen(p1.fd, msg, (size_t)n);
+        n = snprintf(msg, sizeof(msg), "START %d %d\n", MARK_O, game_id);
+        Writen(p2.fd, msg, (size_t)n);
+    }
+    broadcast_board(&g);
 
-        int cmd;
+    while (running) {
+        fd_set rfds;
+        int maxfd = ipc_fd, i, rc;
+        Player *current;
+        FD_ZERO(&rfds);
+        FD_SET(ipc_fd, &rfds);
+        FD_SET(g.black.fd, &rfds);
+        FD_SET(g.white.fd, &rfds);
+        if (g.black.fd > maxfd) maxfd = g.black.fd;
+        if (g.white.fd > maxfd) maxfd = g.white.fd;
+        for (i = 0; i < g.spectator_count; ++i) {
+            int fd = g.spectators[i].player.fd;
+            if (fd >= 0) { FD_SET(fd, &rfds); if (fd > maxfd) maxfd = fd; }
+        }
+        rc = select(maxfd + 1, &rfds, NULL, NULL, NULL);
+        if (rc < 0) { if (errno == EINTR) continue; break; }
 
-        sscanf(buf,"%d",&cmd);
-
-        if(cmd == 2)
-        {
-            int r,c;
-
-            sscanf(buf,"%d %d %d",
-                    &cmd,
-                    &r,
-                    &c);
-
-            if(!valid_move(turn,r,c))
-            {
-                send_ack(current_fd,5);
-                continue;
+        if (FD_ISSET(ipc_fd, &rfds)) {
+            Player spectator;
+            if (recv_fd_with_user(ipc_fd, &spectator) == 0) {
+                if (add_spectator(&g, spectator) != 0) close(spectator.fd);
             }
-
-            flip_disk(turn,r,c);
-
-            send_ack(current_fd,0);
-
-            broadcast_board(current_fd,
-                            opponent_fd);
-
-            return 0;
         }
 
-        else if(cmd == 3){
-            if(can_move(turn))
-            {
-                send_ack(current_fd,5);
-                continue;
+        for (i = 0; i < g.spectator_count; ++i) {
+            int fd = g.spectators[i].player.fd;
+            if (fd >= 0 && FD_ISSET(fd, &rfds)) {
+                char line[256];
+                if (Readline(fd, line, sizeof(line)) <= 0) close_spectator(&g, i);
+                else handle_bet(&g, i, line);
             }
-
-            send_ack(current_fd,0);
-
-            Writen(opponent_fd,"3\n",2);
-
-            return 0;
         }
 
-        else if(cmd == 6)
+        current = g.turn == MARK_X ? &g.black : &g.white;
         {
-            Writen(opponent_fd,
-                   "6\n",
-                   2);
-
-            return -1;
+            Player *other = g.turn == MARK_X ? &g.white : &g.black;
+            if (FD_ISSET(other->fd, &rfds)) {
+                char line[256];
+                if (Readline(other->fd, line, sizeof(line)) <= 0) running = 0;
+                else send_ack(other->fd, ACK_NOT_YOUR_TURN);
+            }
+            if (running && FD_ISSET(current->fd, &rfds)) {
+                char line[256];
+                if (Readline(current->fd, line, sizeof(line)) <= 0 ||
+                    process_player_line(&g, current, line) < 0) running = 0;
+            }
         }
-        else if(cmd == 7)
-        {
-            int black;
-            int white;
-
-            sscanf(buf,
-                "%d %d %d",
-                &cmd,
-                &black,
-                &white);
-
-            printf(
-                "Game Over\n"
-                "Black=%d White=%d\n",
-                black,
-                white
-            );
-
-            if(black > white)
-                printf("Black Wins\n");
-            else if(white > black)
-                printf("White Wins\n");
-            else
-                printf("Draw\n");
-
-            return 0;
+        while (running && !can_move(&g, g.turn)) {
+            ++g.pass_count;
+            if (g.pass_count >= 2) { running = 0; break; }
+            g.turn = -g.turn;
         }
+        if (running && !can_move(&g, MARK_X) && !can_move(&g, MARK_O)) running = 0;
     }
-}
 
-void game_process(int p1, int p2)
-{
-    init_board();
+    g.betting_open = 0;
+    for (int i = 0; i < g.spectator_count; ++i)
+        if (g.spectators[i].player.fd >= 0) Writen(g.spectators[i].player.fd, "24\n", 3);
 
-    int turn = MARK_X;
-    int pass_cnt = 0;
-    Writen(p1, "START -1\n", 9);
-    Writen(p2, "START 1\n", 8);
-
-    broadcast_board(p1,p2);
-    while(1)
     {
-        if(!can_move(turn))
-        {
-            pass_cnt++;
-
-            if(turn == MARK_X)
-                send_pass(p2);
-            else
-                send_pass(p1);
-
-            if(pass_cnt == 2)
-                break;
-
-            turn = -turn;
-            continue;
-        }
-
-        pass_cnt = 0;
-
-        if(turn == MARK_X)
-        {
-            if(handle_move(p1,p2,MARK_X) < 0)
-                break;
-        }
-        else
-        {
-            if(handle_move(p2,p1,MARK_O) < 0)
-                break;
-        }
-
-        turn = -turn;
-
-        if(pass_cnt == 2)
-            break;
+        int black, white, winner;
+        char result[64];
+        int n;
+        count_piece(&g, &black, &white);
+        winner = black > white ? BET_BLACK : (white > black ? BET_WHITE : 0);
+        if (winner == BET_BLACK) db_result(g.black.username, g.white.username);
+        else if (winner == BET_WHITE) db_result(g.white.username, g.black.username);
+        settle_bets(&g, winner);
+        n = snprintf(result, sizeof(result), "7 %d %d\n", black, white);
+        Writen(g.black.fd, result, (size_t)n);
+        Writen(g.white.fd, result, (size_t)n);
+        for (int i = 0; i < g.spectator_count; ++i)
+            if (g.spectators[i].player.fd >= 0) Writen(g.spectators[i].player.fd, result, (size_t)n);
     }
 
-    int black;
-    int white;
-
-    count_piece(&black,
-                &white);
-
-    send_game_over(
-        p1,
-        black,
-        white
-    );
-
-    send_game_over(
-        p2,
-        black,
-        white
-    );
+    for (int i = 0; i < g.spectator_count; ++i)
+        if (g.spectators[i].player.fd >= 0) close(g.spectators[i].player.fd);
+    close(g.black.fd);
+    close(g.white.fd);
+    close(ipc_fd);
+    db_close();
+    _exit(0);
 }
 
-void sig_chld(int signo)
+static void reap_games(ActiveGame games[])
 {
-    while(waitpid(-1, NULL, WNOHANG) > 0)
-        ;
-}
-
-int main()
-{
-    int listenfd, connfd;
+    int status, i;
     pid_t pid;
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+        for (i = 0; i < MAX_GAMES; ++i) {
+            if (games[i].active && games[i].pid == pid) {
+                close(games[i].ipc_fd);
+                games[i].active = 0;
+                break;
+            }
+        }
+    }
+}
 
-    signal(SIGCHLD, sig_chld);
+static ActiveGame *find_game(ActiveGame games[], int game_id)
+{
+    int i;
+    for (i = 0; i < MAX_GAMES; ++i)
+        if (games[i].active && games[i].game_id == game_id) return &games[i];
+    return NULL;
+}
+
+static void send_game_list(int fd, ActiveGame games[])
+{
+    int i;
+    char buf[256];
+    for (i = 0; i < MAX_GAMES; ++i) {
+        if (games[i].active) {
+            int n = snprintf(buf, sizeof(buf), "11 %d %s %s\n",
+                             games[i].game_id, games[i].black, games[i].white);
+            Writen(fd, buf, (size_t)n);
+        }
+    }
+    Writen(fd, "12\n", 3);
+}
+
+int main(void)
+{
+    int listenfd, waiting = 0, next_game_id = 1;
+    Player waiting_player;
+    ActiveGame games[MAX_GAMES];
+    struct sockaddr_in servaddr;
+    memset(games, 0, sizeof(games));
+    signal(SIGPIPE, SIG_IGN);
+    if (db_init() != 0) return 1;
 
     listenfd = Socket(AF_INET, SOCK_STREAM, 0);
-
-    struct sockaddr_in servaddr;
     memset(&servaddr, 0, sizeof(servaddr));
-
     servaddr.sin_family = AF_INET;
     servaddr.sin_addr.s_addr = htonl(INADDR_ANY);
     servaddr.sin_port = htons(SERV_PORT + 10);
-
     Bind(listenfd, (SA *)&servaddr, sizeof(servaddr));
     Listen(listenfd, 20);
 
-    int waiting_fd = -1;
-
-    while(1)
-    {
+    for (;;) {
+        int connfd, game_id = 0;
+        char username[64], line[256];
+        Player player;
+        reap_games(games);
         connfd = Accept(listenfd, NULL, NULL);
-
-        char username[64];
-
-        if(handle_login(connfd, username) < 0)
-        {
-            close(connfd);
-            continue;
+        if (handle_login(connfd, username) < 0) { close(connfd); continue; }
+        send_game_list(connfd, games);
+        if (Readline(connfd, line, sizeof(line)) <= 0) {
+            close(connfd); continue;
         }
-
-        printf("%s waiting for game\n", username);
-
-        if(waiting_fd == -1)
         {
-            waiting_fd = connfd;
-
-            char *msg = "Waiting for opponent...\n";
-
-            Writen(connfd,
-                msg,
-                strlen(msg));
-        }
-        else
-        {
-            int p1 = waiting_fd;
-            int p2 = connfd;
-
-            waiting_fd = -1;
-
-            pid_t pid = Fork();
-
-            if(pid == 0)
-            {
-                close(listenfd);
-
-                game_process(p1,p2);
-
-                close(p1);
-                close(p2);
-
-                exit(0);
+            int cmd, mode;
+            int fields = sscanf(line, "%d %d %d", &cmd, &mode, &game_id);
+            player.fd = connfd;
+            snprintf(player.username, sizeof(player.username), "%s", username);
+            if (cmd != 10) { close(connfd); continue; }
+            if (mode == 1) {
+                ActiveGame *ag;
+                if (fields != 3 || (ag = find_game(games, game_id)) == NULL ||
+                    send_fd_with_user(ag->ipc_fd, connfd, username) < 0) {
+                    send_ack(connfd, ACK_BAD_REQUEST);
+                    close(connfd);
+                } else {
+                    close(connfd); 
+                }
+                continue;
             }
+            if (mode != 0) { close(connfd); continue; }
+        }
 
-            close(p1);
-            close(p2);
+        if (!waiting) {
+            waiting_player = player;
+            waiting = 1;
+            Writen(connfd, "WAITING\n", 8);
+        } else {
+            int sv[2], slot;
+            Player p1 = waiting_player, p2 = player;
+            pid_t pid;
+            waiting = 0;
+            for (slot = 0; slot < MAX_GAMES && games[slot].active; ++slot) {}
+            if (slot == MAX_GAMES || socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0) {
+                send_ack(p1.fd, ACK_BAD_REQUEST);
+                send_ack(p2.fd, ACK_BAD_REQUEST);
+                close(p1.fd); close(p2.fd);
+                continue;
+            }
+            pid = Fork();
+            if (pid == 0) {
+                close(sv[0]);
+                close(listenfd);
+                for (int i = 0; i < MAX_GAMES; ++i)
+                    if (games[i].active) close(games[i].ipc_fd);
+                db_close();
+                game_process(sv[1], next_game_id, p1, p2);
+            }
+            close(sv[1]);
+            close(p1.fd);
+            close(p2.fd);
+            games[slot].active = 1;
+            games[slot].game_id = next_game_id++;
+            games[slot].pid = pid;
+            games[slot].ipc_fd = sv[0];
+            snprintf(games[slot].black, sizeof(games[slot].black), "%s", p1.username);
+            snprintf(games[slot].white, sizeof(games[slot].white), "%s", p2.username);
         }
     }
 }

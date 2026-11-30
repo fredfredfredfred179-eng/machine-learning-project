@@ -292,7 +292,7 @@ int handle_move(
             else
                 printf("Draw\n");
 
-            return;
+            return 0;
         }
     }
 }

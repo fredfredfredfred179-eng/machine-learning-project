@@ -9,6 +9,7 @@
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/select.h>
+#include <fcntl.h>
 #include <mysql/mysql.h>
 
 #define EMPTY 0
@@ -16,6 +17,8 @@
 #define MARK_X -1
 #define MAX_GAMES 64
 #define MAX_SPECTATORS 64
+#define MAX_PENDING_CLIENTS 128
+#define CLIENT_BUFFER_SIZE 2048
 #define BET_BLACK MARK_X
 #define BET_WHITE MARK_O
 
@@ -80,6 +83,20 @@ typedef struct {
     char username[64];
 } IpcSpectatorInfo;
 
+typedef enum {
+    CLIENT_UNUSED = 0,
+    CLIENT_WAIT_LOGIN,
+    CLIENT_WAIT_MODE
+} ClientState;
+
+typedef struct {
+    int fd;
+    ClientState state;
+    char username[64];
+    char input[CLIENT_BUFFER_SIZE];
+    size_t input_len;
+} PendingClient;
+
 static const int dx[8] = {-1,-1,-1,0,0,1,1,1};
 static const int dy[8] = {-1,0,1,-1,1,-1,0,1};
 static MYSQL *conn = NULL;
@@ -97,10 +114,25 @@ static int db_init(void)
     db_close();
     conn = mysql_init(NULL);
     if (conn == NULL) return -1;
-    if (mysql_real_connect(conn, "localhost", "root", "123456",
-                           "othello", 0, NULL, 0) == NULL) {
-        fprintf(stderr, "mysql connect: %s\n", mysql_error(conn));
-        db_close();
+    if(mysql_real_connect(
+        conn,
+        "localhost",
+        "othello_user",
+        "othello123",
+        "othello",
+        0,
+        NULL,
+        0) == NULL)
+    {
+        fprintf(
+            stderr,
+            "mysql connect: %s\n",
+            mysql_error(conn)
+        );
+
+        mysql_close(conn);
+        conn = NULL;
+
         return -1;
     }
     return 0;
@@ -123,6 +155,8 @@ static int db_login(const char *username, const char *password)
     char eu[129], ep[129], sql[512];
     MYSQL_RES *res;
     int ok;
+    if(conn == NULL || mysql_ping(conn) != 0)
+    db_init();
     if (!safe_name(username) || strlen(password) >= 64) return 0;
     mysql_real_escape_string(conn, eu, username, strlen(username));
     mysql_real_escape_string(conn, ep, password, strlen(password));
@@ -139,6 +173,8 @@ static int db_login(const char *username, const char *password)
 
 static int db_get_coins(const char *username)
 {
+    if(conn == NULL || mysql_ping(conn) != 0)
+    db_init();
     char sql[256];
     MYSQL_RES *res;
     MYSQL_ROW row;
@@ -153,6 +189,8 @@ static int db_get_coins(const char *username)
 
 static int db_take_bet(int game_id, const char *bettor, int target, int amount)
 {
+    if(conn == NULL || mysql_ping(conn) != 0)
+    db_init();
     char sql[512];
     const char *side = target == BET_BLACK ? "black" : "white";
     if (mysql_query(conn, "START TRANSACTION") != 0) return -1;
@@ -179,6 +217,8 @@ static int db_take_bet(int game_id, const char *bettor, int target, int amount)
 
 static int db_pay_bet(int game_id, const char *bettor, int payout)
 {
+    if(conn == NULL || mysql_ping(conn) != 0)
+    db_init();
     char sql[512];
     if (mysql_query(conn, "START TRANSACTION") != 0) return -1;
     snprintf(sql, sizeof(sql),
@@ -197,6 +237,8 @@ fail:
 
 static void db_result(const char *winner, const char *loser)
 {
+    if(conn == NULL || mysql_ping(conn) != 0)
+    db_init();
     char sql[512];
     snprintf(sql, sizeof(sql),
              "UPDATE players SET wins=wins+1,coins=coins+50 WHERE username='%s'", winner);
@@ -211,23 +253,6 @@ static void send_ack(int fd, int code)
     char buf[64];
     int n = snprintf(buf, sizeof(buf), "9 %d\n", code);
     Writen(fd, buf, (size_t)n);
-}
-
-static int handle_login(int fd, char *username)
-{
-    char buf[1024], password[64];
-    int cmd;
-    if (Readline(fd, buf, sizeof(buf)) <= 0) return -1;
-    if (sscanf(buf, "%d %63s %63s", &cmd, username, password) != 3 || cmd != 0) {
-        send_ack(fd, ACK_BAD_REQUEST);
-        return -1;
-    }
-    if (!db_login(username, password)) {
-        send_ack(fd, ACK_BAD_REQUEST);
-        return -1;
-    }
-    send_ack(fd, ACK_OK);
-    return 0;
 }
 
 /* Pass an accepted TCP descriptor from parent to a game child. */
@@ -608,27 +633,136 @@ static ActiveGame *find_game(ActiveGame games[], int game_id)
     return NULL;
 }
 
-static void send_game_list(int fd, ActiveGame games[])
+static int send_text(int fd, const char *text)
+{
+    size_t left = strlen(text);
+    const char *p = text;
+    while (left > 0) {
+        ssize_t n = send(fd, p, left, MSG_NOSIGNAL);
+        if (n > 0) { p += n; left -= (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    return 0;
+}
+
+static int set_nonblocking(int fd, int enabled)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    if (enabled) flags |= O_NONBLOCK;
+    else flags &= ~O_NONBLOCK;
+    return fcntl(fd, F_SETFL, flags);
+}
+
+static void pending_close(PendingClient *c)
+{
+    if (c->fd >= 0) close(c->fd);
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+    c->state = CLIENT_UNUSED;
+}
+
+static int pending_add(PendingClient clients[], int fd)
+{
+    int i;
+    for (i = 0; i < MAX_PENDING_CLIENTS; ++i) {
+        if (clients[i].state == CLIENT_UNUSED) {
+            memset(&clients[i], 0, sizeof(clients[i]));
+            clients[i].fd = fd;
+            clients[i].state = CLIENT_WAIT_LOGIN;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Returns 1 with one complete line, 0 if no full line, -1 on disconnect/error. */
+static int pending_read_line(PendingClient *c, char *line, size_t line_size)
+{
+    char *nl;
+    size_t line_len, remain;
+
+    nl = memchr(c->input, '\n', c->input_len);
+    if (nl != NULL) {
+        line_len = (size_t)(nl - c->input) + 1;
+        if (line_len >= line_size) return -1;
+        memcpy(line, c->input, line_len);
+        line[line_len] = '\0';
+        remain = c->input_len - line_len;
+        memmove(c->input, c->input + line_len, remain);
+        c->input_len = remain;
+        return 1;
+    }
+
+    for (;;) {
+        ssize_t n;
+        if (c->input_len == sizeof(c->input)) return -1;
+        n = recv(c->fd, c->input + c->input_len,
+                 sizeof(c->input) - c->input_len, 0);
+        if (n > 0) {
+            c->input_len += (size_t)n;
+            nl = memchr(c->input, '\n', c->input_len);
+            if (nl == NULL) continue;
+            line_len = (size_t)(nl - c->input) + 1;
+            if (line_len >= line_size) return -1;
+            memcpy(line, c->input, line_len);
+            line[line_len] = '\0';
+            remain = c->input_len - line_len;
+            memmove(c->input, c->input + line_len, remain);
+            c->input_len = remain;
+            return 1;
+        }
+        if (n == 0) return -1;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        return -1;
+    }
+}
+
+static int send_match_waiting(int fd)
+{
+    return send_text(fd, "14 0\n");
+}
+
+static int send_match_found(int fd, int game_id, int color,
+                            const char *opponent)
+{
+    char msg[160];
+    snprintf(msg, sizeof(msg), "14 1 %d %d %s\n",
+             game_id, color, opponent);
+    return send_text(fd, msg);
+}
+
+static int send_game_list(int fd, ActiveGame games[])
 {
     int i;
     char buf[256];
     for (i = 0; i < MAX_GAMES; ++i) {
         if (games[i].active) {
-            int n = snprintf(buf, sizeof(buf), "11 %d %s %s\n",
-                             games[i].game_id, games[i].black, games[i].white);
-            Writen(fd, buf, (size_t)n);
+            snprintf(buf, sizeof(buf), "11 %d %s %s\n",
+                     games[i].game_id, games[i].black, games[i].white);
+            if (send_text(fd, buf) < 0) return -1;
         }
     }
-    Writen(fd, "12\n", 3);
+    return send_text(fd, "12\n");
 }
 
 int main(void)
 {
-    int listenfd, waiting = 0, next_game_id = 1;
+    int listenfd;
+    int waiting = 0;
+    int next_game_id = 1;
     Player waiting_player;
     ActiveGame games[MAX_GAMES];
+    PendingClient clients[MAX_PENDING_CLIENTS];
     struct sockaddr_in servaddr;
+    int i;
+
     memset(games, 0, sizeof(games));
+    memset(clients, 0, sizeof(clients));
+    for (i = 0; i < MAX_PENDING_CLIENTS; ++i) clients[i].fd = -1;
+
     signal(SIGPIPE, SIG_IGN);
     if (db_init() != 0) return 1;
 
@@ -638,73 +772,225 @@ int main(void)
     servaddr.sin_addr.s_addr = htonl(INADDR_ANY);
     servaddr.sin_port = htons(SERV_PORT + 10);
     Bind(listenfd, (SA *)&servaddr, sizeof(servaddr));
-    Listen(listenfd, 20);
+    Listen(listenfd, 64);
+
+    printf("[SERVER] listening on port %d\n", SERV_PORT + 10);
+    fflush(stdout);
 
     for (;;) {
-        int connfd, game_id = 0;
-        char username[64], line[256];
-        Player player;
+        fd_set rfds;
+        int maxfd = listenfd;
+        int rc;
+
         reap_games(games);
-        connfd = Accept(listenfd, NULL, NULL);
-        if (handle_login(connfd, username) < 0) { close(connfd); continue; }
-        send_game_list(connfd, games);
-        if (Readline(connfd, line, sizeof(line)) <= 0) {
-            close(connfd); continue;
-        }
-        {
-            int cmd, mode;
-            int fields = sscanf(line, "%d %d %d", &cmd, &mode, &game_id);
-            player.fd = connfd;
-            snprintf(player.username, sizeof(player.username), "%s", username);
-            if (cmd != 10) { close(connfd); continue; }
-            if (mode == 1) {
-                ActiveGame *ag;
-                if (fields != 3 || (ag = find_game(games, game_id)) == NULL ||
-                    send_fd_with_user(ag->ipc_fd, connfd, username) < 0) {
-                    send_ack(connfd, ACK_BAD_REQUEST);
-                    close(connfd);
-                } else {
-                    close(connfd); 
-                }
-                continue;
+        FD_ZERO(&rfds);
+        FD_SET(listenfd, &rfds);
+
+        for (i = 0; i < MAX_PENDING_CLIENTS; ++i) {
+            if (clients[i].state != CLIENT_UNUSED) {
+                FD_SET(clients[i].fd, &rfds);
+                if (clients[i].fd > maxfd) maxfd = clients[i].fd;
             }
-            if (mode != 0) { close(connfd); continue; }
         }
 
-        if (!waiting) {
-            waiting_player = player;
-            waiting = 1;
-            Writen(connfd, "WAITING\n", 8);
-        } else {
-            int sv[2], slot;
-            Player p1 = waiting_player, p2 = player;
-            pid_t pid;
-            waiting = 0;
-            for (slot = 0; slot < MAX_GAMES && games[slot].active; ++slot) {}
-            if (slot == MAX_GAMES || socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0) {
-                send_ack(p1.fd, ACK_BAD_REQUEST);
-                send_ack(p2.fd, ACK_BAD_REQUEST);
-                close(p1.fd); close(p2.fd);
-                continue;
+        rc = select(maxfd + 1, &rfds, NULL, NULL, NULL);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            perror("select");
+            break;
+        }
+
+        if (FD_ISSET(listenfd, &rfds)) {
+            int connfd = Accept(listenfd, NULL, NULL);
+            if (set_nonblocking(connfd, 1) < 0 ||
+                pending_add(clients, connfd) < 0) {
+                send_text(connfd, "9 5\n");
+                close(connfd);
+            } else {
+                printf("[CONNECT] fd=%d\n", connfd);
+                fflush(stdout);
             }
-            pid = Fork();
-            if (pid == 0) {
-                close(sv[0]);
-                close(listenfd);
-                for (int i = 0; i < MAX_GAMES; ++i)
-                    if (games[i].active) close(games[i].ipc_fd);
-                db_close();
-                game_process(sv[1], next_game_id, p1, p2);
+        }
+
+        for (i = 0; i < MAX_PENDING_CLIENTS; ++i) {
+            PendingClient *c = &clients[i];
+            int keep_processing = 1;
+
+            if (c->state == CLIENT_UNUSED) continue;
+            if (!FD_ISSET(c->fd, &rfds) && c->input_len == 0) continue;
+
+            while (keep_processing && c->state != CLIENT_UNUSED) {
+                char line[512];
+                int line_rc = pending_read_line(c, line, sizeof(line));
+                if (line_rc < 0) {
+                    printf("[DISCONNECT] fd=%d user=%s\n", c->fd, c->username);
+                    pending_close(c);
+                    break;
+                }
+                if (line_rc == 0) break;
+
+                if (c->state == CLIENT_WAIT_LOGIN) {
+                    int cmd;
+                    char password[64];
+                    printf("[LOGIN-TRY] fd=%d line='%s'\n",c->fd, line);fflush(stdout);
+                    int ret = sscanf(line,"%d %63s %63s",&cmd,c->username,password);
+
+                    if (ret != 3 || cmd != 0) {
+                        printf("[PARSE FAIL]\n");
+                        send_text(c->fd, "9 5\n");
+                        pending_close(c);
+                        break;
+                    }
+
+                    int ok = db_login(c->username, password);
+
+                    printf("[DBLOGIN] user=%s result=%d\n",
+                        c->username,
+                        ok);
+                    fflush(stdout);
+
+                    if (!ok) {
+                        printf("[MYSQL ERROR] %s\n",
+                            mysql_error(conn));
+                        fflush(stdout);
+
+                        send_text(c->fd, "9 5\n");
+                        pending_close(c);
+                        break;
+                    }
+
+                    if (send_text(c->fd, "9 0\n") < 0 ||
+                        send_game_list(c->fd, games) < 0) {
+                        pending_close(c);
+                        break;
+                    }
+                    c->state = CLIENT_WAIT_MODE;
+                    printf("[LOGIN] %s fd=%d\n", c->username, c->fd);
+                    fflush(stdout);
+                    continue;
+                }
+
+                if (c->state == CLIENT_WAIT_MODE) {
+                    int cmd, mode, game_id = 0;
+                    int fields = sscanf(line, "%d %d %d", &cmd, &mode, &game_id);
+                    Player player;
+
+                    if (fields < 2 || cmd != 10) {
+                        send_text(c->fd, "9 5\n");
+                        continue;
+                    }
+
+                    player.fd = c->fd;
+                    snprintf(player.username, sizeof(player.username), "%s", c->username);
+
+                    if (mode == 1) {
+                        ActiveGame *ag = fields == 3 ? find_game(games, game_id) : NULL;
+                        if (ag == NULL) {
+                            send_text(c->fd, "9 5\n");
+                            continue;
+                        }
+
+                        set_nonblocking(c->fd, 0);
+                        if (send_fd_with_user(ag->ipc_fd, c->fd, c->username) < 0) {
+                            send_text(c->fd, "9 5\n");
+                            pending_close(c);
+                        } else {
+                            close(c->fd);
+                            c->fd = -1;
+                            c->state = CLIENT_UNUSED;
+                            c->input_len = 0;
+                        }
+                        break;
+                    }
+
+                    if (mode != 0) {
+                        send_text(c->fd, "9 5\n");
+                        continue;
+                    }
+
+                    /* The game child uses Readline(), so restore blocking mode. */
+                    set_nonblocking(c->fd, 0);
+                    c->fd = -1;
+                    c->state = CLIENT_UNUSED;
+                    c->input_len = 0;
+
+                    if (!waiting) {
+                        waiting_player = player;
+                        waiting = 1;
+                        printf("[MATCH] %s waiting\n", player.username);
+                        fflush(stdout);
+                        if (send_match_waiting(player.fd) < 0) {
+                            close(player.fd);
+                            waiting = 0;
+                        }
+                    } else {
+                        int sv[2], slot;
+                        int this_game_id = next_game_id;
+                        Player p1 = waiting_player;
+                        Player p2 = player;
+                        pid_t pid;
+                        waiting = 0;
+
+                        for (slot = 0;
+                             slot < MAX_GAMES && games[slot].active;
+                             ++slot) {}
+
+                        if (slot == MAX_GAMES ||
+                            socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0) {
+                            send_text(p1.fd, "9 5\n");
+                            send_text(p2.fd, "9 5\n");
+                            close(p1.fd);
+                            close(p2.fd);
+                            break;
+                        }
+
+                        if (send_match_found(p1.fd, this_game_id,
+                                             MARK_X, p2.username) < 0 ||
+                            send_match_found(p2.fd, this_game_id,
+                                             MARK_O, p1.username) < 0) {
+                            close(sv[0]); close(sv[1]);
+                            close(p1.fd); close(p2.fd);
+                            break;
+                        }
+
+                        pid = Fork();
+                        if (pid == 0) {
+                            int j;
+                            close(sv[0]);
+                            close(listenfd);
+                            for (j = 0; j < MAX_PENDING_CLIENTS; ++j)
+                                if (clients[j].state != CLIENT_UNUSED)
+                                    close(clients[j].fd);
+                            for (j = 0; j < MAX_GAMES; ++j)
+                                if (games[j].active) close(games[j].ipc_fd);
+                            //db_close();
+                            game_process(sv[1], this_game_id, p1, p2);
+                        }
+
+                        close(sv[1]);
+                        close(p1.fd);
+                        close(p2.fd);
+                        games[slot].active = 1;
+                        games[slot].game_id = this_game_id;
+                        games[slot].pid = pid;
+                        games[slot].ipc_fd = sv[0];
+                        snprintf(games[slot].black,
+                                 sizeof(games[slot].black), "%s", p1.username);
+                        snprintf(games[slot].white,
+                                 sizeof(games[slot].white), "%s", p2.username);
+                        next_game_id++;
+
+                        printf("[MATCH] game=%d %s vs %s\n",
+                               this_game_id, p1.username, p2.username);
+                        fflush(stdout);
+                    }
+                    keep_processing = 0;
+                }
             }
-            close(sv[1]);
-            close(p1.fd);
-            close(p2.fd);
-            games[slot].active = 1;
-            games[slot].game_id = next_game_id++;
-            games[slot].pid = pid;
-            games[slot].ipc_fd = sv[0];
-            snprintf(games[slot].black, sizeof(games[slot].black), "%s", p1.username);
-            snprintf(games[slot].white, sizeof(games[slot].white), "%s", p2.username);
         }
     }
+
+    close(listenfd);
+    db_close();
+    return 0;
 }

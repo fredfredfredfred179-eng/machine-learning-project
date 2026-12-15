@@ -1,280 +1,101 @@
 #include "unp.h"
 #include "client_copy_message.h"
-#include<string.h>
-
-#define BLACK CLIENT_COPY_BLACK
-#define WHITE CLIENT_COPY_WHITE
-#define EMPTY CLIENT_COPY_EMPTY
-
-/* The original blocking login / START / BOARD / move / ACK flow lives here.
- * GTK only replaces scanf/printf through these two callbacks. */
-static int confd;
-static int curtutn;
-static int board[8][8];
-static const int dx[8] = {-1,-1,-1,0,0,1,1,1};
-static const int dy[8] = {-1,0,1,-1,1,-1,0,1};
-static ClientCopyView view;
-static ClientCopyUpdate update_view;
-static ClientCopyGetMove read_move;
-static void *callback_data;
-
-static void publish(ClientCopyState state, const char *status)
-{
-    memcpy(view.board, board, sizeof(board));
-    view.turn = curtutn;
-    view.state = state;
-    snprintf(view.status, sizeof(view.status), "%s", status);
-    update_view(&view, callback_data);
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+static int dx[]={-1,-1,-1,0,0,1,1,1},dy[]={-1,0,1,-1,1,-1,0,1};
+int client_copy_valid_move(const int b[8][8],int side,int r,int c){
+ if((side!=1&&side!=-1)||r<0||r>7||c<0||c>7||b[r][c])return 0;
+ for(int k=0;k<8;k++){int x=r+dx[k],y=c+dy[k],n=0;
+ while(x>=0&&x<8&&y>=0&&y<8&&b[x][y]==-side){x+=dx[k];y+=dy[k];n++;}
+ if(n&&x>=0&&x<8&&y>=0&&y<8&&b[x][y]==side)return 1;}return 0;
 }
-
-int client_copy_message_connect(const char *address)
-{
-    struct sockaddr_in servaddr;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0)
-        return -1;
-    bzero(&servaddr, sizeof(servaddr));
-    servaddr.sin_family = AF_INET;
-    servaddr.sin_port = htons(SERV_PORT + 10);
-    if (inet_pton(AF_INET, address, &servaddr.sin_addr) != 1) {
-        close(fd);
-        errno = EINVAL;
-        return -1;
-    }
-
-    /* Bound connection time so closing the window also works when the server
-     * is unreachable. This changes no application messages. */
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
-        goto failed;
-    if (connect(fd, (SA *)&servaddr, sizeof(servaddr)) < 0) {
-        if (errno != EINPROGRESS)
-            goto failed;
-        struct pollfd pending = { .fd = fd, .events = POLLOUT };
-        int ready;
-        do {
-            ready = poll(&pending, 1, 5000);
-        } while (ready < 0 && errno == EINTR);
-        if (ready <= 0) {
-            if (ready == 0)
-                errno = ETIMEDOUT;
-            goto failed;
-        }
-        int error = 0;
-        socklen_t length = sizeof(error);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0)
-            goto failed;
-        if (error) {
-            errno = error;
-            goto failed;
-        }
-    }
-    if (fcntl(fd, F_SETFL, flags) < 0)
-        goto failed;
-    return fd;
-failed: {
-    int error = errno;
-    close(fd);
-    errno = error;
-    return -1;
+int client_copy_message_connect(const char *ip){
+ struct sockaddr_in sa={0};int fd=socket(AF_INET,SOCK_STREAM,0);if(fd<0)return -1;
+ sa.sin_family=AF_INET;sa.sin_port=htons(SERV_PORT+10);
+ if(inet_pton(AF_INET,ip,&sa.sin_addr)!=1){close(fd);errno=EINVAL;return -1;}
+ int flags=fcntl(fd,F_GETFL,0);if(flags<0||fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0){close(fd);return -1;}
+ int rc=connect(fd,(SA*)&sa,sizeof(sa));if(rc<0&&errno!=EINPROGRESS){close(fd);return -1;}
+ if(rc<0){struct pollfd p={.fd=fd,.events=POLLOUT};if(poll(&p,1,5000)<=0){close(fd);errno=ETIMEDOUT;return -1;}
+ int err=0;socklen_t len=sizeof(err);if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&len)<0||err){close(fd);errno=err?err:ECONNREFUSED;return -1;}}
+ fcntl(fd,F_SETFL,flags);return fd;
 }
+static int sendmsg_line(int fd,const char *s){size_t n=strlen(s);return writen(fd,(void*)s,n)==(ssize_t)n?0:-1;}
+/* Read exactly one line without read-ahead, so poll() never misses buffered lines. */
+static int line(int fd,char *s,size_t cap){size_t n=0;char ch;
+ while(n+1<cap){ssize_t r=recv(fd,&ch,1,0);if(r<=0){if(r<0&&errno==EINTR)continue;return -1;}s[n++]=ch;if(ch=='\n'){s[n]=0;return 0;}}
+ return -1;
 }
-
-static int login(const char *name)
-{
-    char buf[70] = {0};
-    sprintf(buf,"%d %s\n",0,name);
-    if (writen(confd,buf,strlen(buf)) < 0 ||
-        readline(confd,buf,sizeof(buf)-1) <= 0)
-        return -1;
-    return strcmp(buf,"9 0\n");
+static void publish(ClientCopyView *v,ClientCopyUpdate cb,void *ctx,const char *msg){
+ snprintf(v->status,sizeof(v->status),"%s",msg);cb(v,ctx);
 }
-
-static int wait_to_start(int *bow)
-{
-    char buf[64] = {0};
-    if (readline(confd,buf,sizeof(buf)-1) <= 0)
-        return -1;
-    if (!strcmp(buf,"Waiting for opponent...\n")) {
-        publish(CLIENT_COPY_WAITING, "Waiting for opponent");
-        if (readline(confd,buf,sizeof(buf)-1) <= 0)
-            return -1;
-    }
-    if (sscanf(buf,"START %d",bow) != 1 || (*bow != BLACK && *bow != WHITE))
-        return -1;
-    return 0;
+static int board(int fd,ClientCopyView *v){char s[512];
+ for(int r=0;r<8;r++){if(line(fd,s,sizeof(s)))return -1;char *p=s,*end;
+ for(int c=0;c<8;c++){long x=strtol(p,&end,10);if(end==p||(x!=-1&&x!=0&&x!=1))return -1;v->board[r][c]=x;p=end;}}
+ return 0;
 }
-
-static void board_init(void)
-{
-    memset(board, 0, sizeof(board));
-    board[3][3]=WHITE;
-    board[4][4]=WHITE;
-    board[3][4]=BLACK;
-    board[4][3]=BLACK;
-}
-
-int client_copy_valid_move(const int position[8][8], int turn, int r, int c)
-{
-    if (r<0 || r>=8 || c<0 || c>=8 || position[r][c]!=EMPTY)
-        return 0;
-    int opp=-turn;
-    for (int dir=0; dir<8; dir++) {
-        int x=r+dx[dir], y=c+dy[dir], cnt=0;
-        while (x>=0 && x<8 && y>=0 && y<8 && position[x][y]==opp) {
-            cnt++;
-            x+=dx[dir];
-            y+=dy[dir];
-        }
-        if (cnt>0 && x>=0 && x<8 && y>=0 && y<8 && position[x][y]==turn)
-            return 1;
-    }
-    return 0;
-}
-
-static void flip_disk(int turn,int r,int c)
-{
-    int opp=-turn;
-    board[r][c]=turn;
-    for (int dir=0;dir<8;dir++) {
-        int x=r+dx[dir], y=c+dy[dir], cnt=0;
-        while (x>=0 && x<8 && y>=0 && y<8 && board[x][y]==opp) {
-            cnt++;
-            x+=dx[dir];
-            y+=dy[dir];
-        }
-        if (cnt>0 && x>=0 && x<8 && y>=0 && y<8 && board[x][y]==turn) {
-            x=r+dx[dir];
-            y=c+dy[dir];
-            while (board[x][y]==opp) {
-                board[x][y]=turn;
-                x+=dx[dir];
-                y+=dy[dir];
-            }
-        }
-    }
-}
-
-static int input(void)
-{
-    for (;;) {
-        int row, col;
-        publish(CLIENT_COPY_YOUR_TURN, "輪到你了");
-        if (!read_move(&row, &col, callback_data))
-            return -1;
-        if (!client_copy_valid_move(board,curtutn,row,col)) {
-            publish(CLIENT_COPY_PLAYING, "無效落點");
-            continue;
-        }
-        char buf[64]={0};
-        sprintf(buf,"%d %d %d\n",2,row,col);
-        if (writen(confd,buf,strlen(buf)) < 0 ||
-            readline(confd,buf,sizeof(buf)-1) <= 0)
-            return -1;
-        int ctl,co;
-        if (sscanf(buf,"%d %d",&ctl,&co) != 2 || ctl != 9)
-            return -1;
-        if (co==0) {
-            flip_disk(curtutn,row,col);
-            publish(CLIENT_COPY_PLAYING, "waiting");
-            return 0;
-        }else 
-        publish(CLIENT_COPY_PLAYING, "rejected");
-    }
-}
-
-static int read_board(void)
-{
-    char buf[64]={0};
-    for (int i=0;i<8;i++) {
-        if (readline(confd,buf,sizeof(buf)-1) <= 0)
-            return -1;
-        char *win=buf;
-        for (int j=0;j<8;j++) {
-            if (sscanf(win,"%d",&board[i][j]) != 1)
-                return -1;
-            if (j != 7) {
-                win=strpbrk(win," ");
-                if (win==NULL)
-                    return -1;
-                win++;
-            }
-        }
-    }
-    curtutn=-curtutn;
-    return 0;
-}
-
-static int in_game(int plr)
-{
-    board_init();
-    for (;;) {
-        char buf[64]={0};
-        if (readline(confd,buf,sizeof(buf)-1) <= 0)
-            return -1;
-        if (!strcmp(buf,"BOARD\n")) {
-            if (read_board() < 0)
-                return -1;
-        } else if (!strcmp(buf,"3\n")) {
-            curtutn=-curtutn;
-        } else if (!strcmp(buf,"6\n")) {
-            view.winner=plr;
-            publish(CLIENT_COPY_FINISHED, "opponent leave");
-            return 0;
-        } else {
-            int ctl,wc,bc;
-            if (sscanf(buf,"%d %d %d",&ctl,&bc,&wc) != 3 || ctl != 7)
-                return -1;
-            view.winner = bc>wc ? BLACK : bc<wc ? WHITE : EMPTY;
-            char status[160];
-            snprintf(status, sizeof(status), "%s black %d:white %d",
-                     view.winner==EMPTY ? "draw" : view.winner==plr ? "win" : "loss", bc, wc);
-            publish(CLIENT_COPY_FINISHED, status);
-            return 0;
-        }
-        publish(CLIENT_COPY_PLAYING, curtutn==plr ? "your turn" : "opponent's turn");
-        if (curtutn==plr) {
-            int can_move=0;
-            for (int r=0; r<8 && !can_move; r++)
-                for (int c=0; c<8 && !can_move; c++)
-                    can_move=client_copy_valid_move(board,curtutn,r,c);
-            /* The server handles passes itself. With no legal square, keep
-             * receiving its pass/result rather than waiting for a GUI click. */
-            if (can_move && input() < 0)
-                return -1;
-            if (!can_move) {
-                curtutn=-curtutn;
-                publish(CLIENT_COPY_PLAYING, "no avalible position");
-            }
-        }
-    }
-}
-
-int client_copy_message_play(int fd, const char *name, ClientCopyUpdate update,
-                             ClientCopyGetMove get_move, void *data)
-{
-    confd=fd;
-    curtutn=WHITE;
-    memset(board, 0, sizeof(board));
-    memset(&view, 0, sizeof(view));
-    update_view=update;
-    read_move=get_move;
-    callback_data=data;
-    //publish(CLIENT_COPY_WAITING, "正在登入");
-    if (login(name)) {
-        publish(CLIENT_COPY_ERROR, "登入失敗");
-        return -1;
-    }
-    publish(CLIENT_COPY_WAITING, "等待對手");
-    int bow;
-    if (wait_to_start(&bow) < 0) {
-        publish(CLIENT_COPY_ERROR, "等待對手時連線已中斷");
-        return -1;
-    }
-    view.player=bow;
-    if (in_game(bow) < 0) {
-        publish(CLIENT_COPY_ERROR, "連線已中斷或收到無效訊息");
-        return -1;
-    }
-    return 0;
+int client_copy_message_session(int fd,const char *name,const char *password,
+ ClientCopyUpdate cb,ClientCopyNextCommand next,void *ctx){
+ ClientCopyView v={0};char s[512],msg[512];int mode=0,ack=0,seen=0,own_board=0;
+ v.betting_open=1;v.state=CLIENT_COPY_WAITING;publish(&v,cb,ctx,"正在登入");
+ int n=snprintf(msg,sizeof(msg),"0 %s %s\n",name,password);
+ if(n<0||n>=(int)sizeof(msg)||sendmsg_line(fd,msg)||line(fd,s,sizeof(s)))goto fail;
+ if(strcmp(s,"9 0\n")){v.state=CLIENT_COPY_ERROR;publish(&v,cb,ctx,"登入失敗：帳號或密碼錯誤");return -1;}
+ v.state=CLIENT_COPY_LOBBY;publish(&v,cb,ctx,"登入成功，正在讀取比賽清單");
+ for(;;){int id;char black[64],white[64];if(line(fd,s,sizeof(s)))goto fail;
+ if(!strcmp(s,"12\n"))break;
+ if(sscanf(s,"11 %d %63s %63s",&id,black,white)!=3)goto fail;
+ size_t used=strlen(v.games);if(used+140<sizeof(v.games))snprintf(v.games+used,sizeof(v.games)-used,"%d: %s vs %s\n",id,black,white);
+ }
+ publish(&v,cb,ctx,"請選擇配對或觀戰");
+ for(;;){ClientCopyCommand cmd;
+ while(next(&cmd,ctx)){
+ if(mode==0&&cmd.type==1){if(sendmsg_line(fd,"10 0\n"))goto fail;mode=1;v.state=CLIENT_COPY_WAITING;publish(&v,cb,ctx,"已送出配對請求");}
+ else if(mode==0&&cmd.type==2&&cmd.a>0){snprintf(msg,sizeof(msg),"10 1 %d\n",cmd.a);if(sendmsg_line(fd,msg))goto fail;mode=2;v.state=CLIENT_COPY_WAITING;publish(&v,cb,ctx,"正在加入觀戰");}
+ else if(mode==3&&cmd.type==3&&v.state==CLIENT_COPY_YOUR_TURN&&!ack&&client_copy_valid_move(v.board,v.player,cmd.a,cmd.b)){
+ snprintf(msg,sizeof(msg),"2 %d %d\n",cmd.a,cmd.b);if(sendmsg_line(fd,msg))goto fail;ack=2;v.state=CLIENT_COPY_PLAYING;publish(&v,cb,ctx,"正在送出落子");}
+ else if(mode==4&&cmd.type==4&&!ack&&!v.has_bet&&v.betting_open&&(cmd.a==-1||cmd.a==1)&&cmd.b>0){
+ snprintf(msg,sizeof(msg),"20 %d %d\n",cmd.a,cmd.b);if(sendmsg_line(fd,msg))goto fail;ack=20;publish(&v,cb,ctx,"正在送出下注");}
+ }
+ struct pollfd p={.fd=fd,.events=POLLIN};int rc=poll(&p,1,60);
+ if(rc<0){if(errno==EINTR)continue;goto fail;}if(!rc)continue;
+ if(line(fd,s,sizeof(s)))goto fail;
+ int a,b,id;char black[64],white[64];
+ if(sscanf(s,"9 %d",&a)==1&&s[0]=='9'){
+ if(ack==2){ack=0;if(a==0){v.turn=-v.player;own_board=1;publish(&v,cb,ctx,"落子成功");}
+ else{v.state=CLIENT_COPY_YOUR_TURN;publish(&v,cb,ctx,a==6?"尚未輪到你":"非法落子");}}
+ else if(ack==20){ack=0;if(a==0){v.has_bet=1;publish(&v,cb,ctx,"下注成功");}
+ else publish(&v,cb,ctx,a==7?"籌碼不足或資料庫錯誤":a==8?"已停止下注":"下注格式錯誤或重複下注");}
+ else if(mode==2){mode=0;v.state=CLIENT_COPY_LOBBY;publish(&v,cb,ctx,"無法加入指定比賽");}
+ continue;}
+ if(!strcmp(s,"14 0\n")){publish(&v,cb,ctx,"已進入配對佇列，等待對手");continue;}
+ if(sscanf(s,"14 1 %d %d %63s",&id,&a,black)==3&&(a==-1||a==1)){
+ v.game_id=id;v.player=a;snprintf(v.opponent,sizeof(v.opponent),"%s",black);publish(&v,cb,ctx,"配對成功，等待遊戲開始");continue;}
+ if(sscanf(s,"START %d %d",&a,&id)==2&&(a==-1||a==1)){
+ mode=3;v.game_id=id;v.player=a;v.turn=-1;seen=0;own_board=0;v.state=CLIENT_COPY_PLAYING;publish(&v,cb,ctx,"遊戲開始");continue;}
+ if(sscanf(s,"13 %d %63s %63s",&id,black,white)==3){
+ mode=4;v.game_id=id;v.player=0;v.state=CLIENT_COPY_SPECTATING;
+ snprintf(v.opponent,sizeof(v.opponent),"%s vs %s",black,white);publish(&v,cb,ctx,"已加入觀戰");continue;}
+ if(!strncmp(s,"BOARD ",6)&&sscanf(s,"BOARD %d",&id)==1){
+ if(board(fd,&v))goto fail;
+ v.game_id=id;
+ if(mode==3){if(own_board)own_board=0;else if(seen)v.turn=-v.turn;seen=1;
+ v.state=v.turn==v.player?CLIENT_COPY_YOUR_TURN:CLIENT_COPY_PLAYING;
+ publish(&v,cb,ctx,v.state==CLIENT_COPY_YOUR_TURN?"輪到你落子":"等待對手落子");}
+ else{v.state=CLIENT_COPY_SPECTATING;publish(&v,cb,ctx,"觀戰棋盤已更新");}continue;}
+ if(sscanf(s,"3 %d",&a)==1&&s[0]=='3'){if(v.turn==a)v.turn=-a;
+ v.state=v.turn==v.player?CLIENT_COPY_YOUR_TURN:CLIENT_COPY_PLAYING;publish(&v,cb,ctx,"自動 Pass");continue;}
+ if(sscanf(s,"21 %lf %lf %lld %lld",&v.black_odds,&v.white_odds,&v.black_pool,&v.white_pool)==4){publish(&v,cb,ctx,"賠率及彩池已更新");continue;}
+ if(!strcmp(s,"24\n")){v.betting_open=0;publish(&v,cb,ctx,"已停止下注");continue;}
+ if(sscanf(s,"22 %d %d",&v.payout,&v.coins)==2){snprintf(msg,sizeof(msg),"派彩 %d，剩餘籌碼 %d",v.payout,v.coins);publish(&v,cb,ctx,msg);continue;}
+ if(sscanf(s,"7 %d %d",&a,&b)==2){v.winner=a>b?-1:a<b?1:0;v.state=CLIENT_COPY_FINISHED;
+ snprintf(msg,sizeof(msg),"比賽結束：黑 %d 白 %d，%s",a,b,v.winner==-1?"黑勝":v.winner==1?"白勝":"平手");publish(&v,cb,ctx,msg);return 0;}
+ }
+fail:v.state=CLIENT_COPY_ERROR;publish(&v,cb,ctx,"連線中斷或收到無效訊息");return -1;
 }

@@ -1,7 +1,7 @@
 -- =========================================================
 -- 黑白棋專題資料庫初始化檔案
 -- 執行方式：
--- mysql -u root -p < othello.sql
+-- sudo mysql < othello.sql
 -- =========================================================
 
 -- 1. 建立資料庫
@@ -161,10 +161,10 @@ INSERT INTO players (
     coins
 )
 VALUES
-    ('player1', '123456', 1000),
-    ('player2', '123456', 1000),
-    ('spectator1', '123456', 5000),
-    ('spectator2', '123456', 5000)
+    ('p1', '123456', 1000),
+    ('p2', '123456', 1000),
+    ('p3', '123456', 5000),
+    ('p4', '123456', 5000)
 ON DUPLICATE KEY UPDATE
     username = VALUES(username);
 
@@ -183,3 +183,5 @@ SELECT
     losses,
     created_at
 FROM players;
+
+SHOW CREATE TABLE game_history;

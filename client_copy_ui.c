@@ -2,6 +2,7 @@
 #include "client_copy_message.h"
 #include <gtk/gtk.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -13,7 +14,10 @@ typedef struct {
 
 typedef struct {
     GtkApplication *application;
-    GtkWidget *window, *address, *name, *connect_button;
+    GtkWidget *window, *address, *name, *password, *connect_button;
+    GtkWidget *lobby, *games_label, *game_id_entry, *match_button, *watch_button;
+    GtkWidget *bet_box, *bet_amount, *bet_side, *bet_button, *odds_label;
+    GtkWidget *return_button;
     GtkWidget *board, *score, *player, *turn, *status;
     ClientCopyView view;
     GAsyncQueue *updates, *moves;
@@ -23,7 +27,7 @@ typedef struct {
     gint closing;
     gboolean can_move;
     guint timer;
-    char *server_address, *username;
+    char *server_address, *username, *password_text;
     const char *initial_address;
 } ClientUi;
 
@@ -35,15 +39,54 @@ static void receive_view(const ClientCopyView *view, void *data)
     g_async_queue_push(ui->updates, copy);
 }
 
-static int receive_move(int *row, int *col, void *data)
+static int next_command(ClientCopyCommand *cmd, void *data)
 {
     ClientUi *ui = data;
-    Move *move = g_async_queue_pop(ui->moves);
-    int ready = !move->cancel && !g_atomic_int_get(&ui->closing);
-    *row = move->row;
-    *col = move->col;
-    g_free(move);
-    return ready;
+    ClientCopyCommand *item = g_async_queue_try_pop(ui->moves);
+    if (!item) return 0;
+    *cmd = *item;
+    g_free(item);
+    return !g_atomic_int_get(&ui->closing);
+}
+static void queue_command(ClientUi *ui, int type, int a, int b)
+{
+    ClientCopyCommand *cmd = g_new0(ClientCopyCommand, 1);
+    cmd->type=type;cmd->a=a;cmd->b=b;
+    g_async_queue_push(ui->moves,cmd);
+}
+static void start_match(GtkButton *button, gpointer data)
+{
+    (void)button;
+    ClientUi *ui=data;
+    queue_command(ui,1,0,0);
+    gtk_widget_set_sensitive(ui->match_button,FALSE);
+    gtk_widget_set_sensitive(ui->watch_button,FALSE);
+}
+static void start_watch(GtkButton *button, gpointer data)
+{
+    (void)button;
+    ClientUi *ui=data;
+    const char *text=gtk_editable_get_text(GTK_EDITABLE(ui->game_id_entry));
+    char *end=NULL;long id=strtol(text,&end,10);
+    if (!*text || *end || id<1 || id>2147483647L) {
+        gtk_label_set_text(GTK_LABEL(ui->status),"請輸入有效的比賽編號");return;
+    }
+    queue_command(ui,2,(int)id,0);
+    gtk_widget_set_sensitive(ui->match_button,FALSE);
+    gtk_widget_set_sensitive(ui->watch_button,FALSE);
+}
+static void place_bet(GtkButton *button, gpointer data)
+{
+    (void)button;
+    ClientUi *ui=data;
+    const char *text=gtk_editable_get_text(GTK_EDITABLE(ui->bet_amount));
+    char *end=NULL;long amount=strtol(text,&end,10);
+    if(!*text||*end||amount<=0||amount>2147483647L){
+        gtk_label_set_text(GTK_LABEL(ui->status),"下注金額必須是正整數");return;
+    }
+    int side=gtk_drop_down_get_selected(GTK_DROP_DOWN(ui->bet_side))==0?-1:1;
+    queue_command(ui,4,side,(int)amount);
+    gtk_widget_set_sensitive(ui->bet_button,FALSE);
 }
 
 static gpointer run_game(gpointer data)
@@ -61,7 +104,7 @@ static gpointer run_game(gpointer data)
     gboolean closing = g_atomic_int_get(&ui->closing);
     g_mutex_unlock(&ui->socket_lock);
     if (!closing)
-        client_copy_message_play(fd, ui->username, receive_view, receive_move, ui);
+        client_copy_message_session(fd, ui->username, ui->password_text, receive_view, next_command, ui);
     g_mutex_lock(&ui->socket_lock);
     ui->fd = -1;
     close(fd);
@@ -135,6 +178,31 @@ static void draw_board(GtkDrawingArea *area, cairo_t *cr, int width, int height,
     }
 }
 
+static void return_to_lobby(GtkButton *button, gpointer data)
+{
+    (void)button;
+    ClientUi *ui=data;
+    if (ui->view.state != CLIENT_COPY_FINISHED && ui->view.state != CLIENT_COPY_ERROR) return;
+    /* The server closes the old TCP connection at game end. Reconnect and
+       authenticate again to obtain a fresh game list and lobby session. */
+    if (ui->worker) {g_thread_join(ui->worker);ui->worker=NULL;}
+    while (g_async_queue_length(ui->moves)>0) {
+        gpointer old=g_async_queue_try_pop(ui->moves);
+        if (!old) break;
+        g_free(old);
+    }
+    memset(&ui->view,0,sizeof(ui->view));
+    ui->view.board[3][3]=ui->view.board[4][4]=CLIENT_COPY_WHITE;
+    ui->view.board[3][4]=ui->view.board[4][3]=CLIENT_COPY_BLACK;
+    ui->can_move=FALSE;
+    gtk_widget_set_visible(ui->return_button,FALSE);
+    gtk_widget_set_visible(ui->lobby,FALSE);
+    gtk_widget_set_visible(ui->bet_box,FALSE);
+    gtk_label_set_text(GTK_LABEL(ui->status),"正在重新登入並返回大廳");
+    gtk_widget_queue_draw(ui->board);
+    ui->worker=g_thread_new("client-network",run_game,ui);
+}
+
 static gboolean refresh(gpointer data)
 {
     ClientUi *ui = data;
@@ -148,6 +216,20 @@ static gboolean refresh(gpointer data)
     if (!changed)
         return G_SOURCE_CONTINUE;
     ui->can_move = ui->view.state == CLIENT_COPY_YOUR_TURN;
+    gtk_widget_set_visible(ui->return_button,
+        ui->view.state==CLIENT_COPY_FINISHED || ui->view.state==CLIENT_COPY_ERROR);
+    gboolean lobby=ui->view.state==CLIENT_COPY_LOBBY;
+    gtk_widget_set_visible(ui->lobby,lobby);
+    gtk_label_set_text(GTK_LABEL(ui->games_label),ui->view.games[0]?ui->view.games:"目前沒有進行中的比賽");
+    gtk_widget_set_sensitive(ui->match_button,lobby);
+    gtk_widget_set_sensitive(ui->watch_button,lobby);
+    gboolean spectator=ui->view.state==CLIENT_COPY_SPECTATING;
+    gtk_widget_set_visible(ui->bet_box,spectator);
+    gtk_widget_set_sensitive(ui->bet_button,spectator && ui->view.betting_open && !ui->view.has_bet);
+    char odds[200];
+    g_snprintf(odds,sizeof(odds),"黑方 %.2f 倍 (彩池 %lld)    白方 %.2f 倍 (彩池 %lld)",
+        ui->view.black_odds,ui->view.black_pool,ui->view.white_odds,ui->view.white_pool);
+    gtk_label_set_text(GTK_LABEL(ui->odds_label),odds);
     gtk_label_set_text(GTK_LABEL(ui->status), ui->view.status);
     int black = 0, white = 0;
     for (int r = 0; r < 8; r++)
@@ -159,7 +241,7 @@ static gboolean refresh(gpointer data)
     g_snprintf(score, sizeof(score), "黑  %d     白  %d", black, white);
     gtk_label_set_text(GTK_LABEL(ui->score), score);
     gtk_label_set_text(GTK_LABEL(ui->player), ui->view.player == CLIENT_COPY_BLACK ?
-                       "黑棋" : ui->view.player == CLIENT_COPY_WHITE ? "白棋" : "尚未配對");
+                       "黑棋" : ui->view.player == CLIENT_COPY_WHITE ? "白棋" : ui->view.state==CLIENT_COPY_SPECTATING ? "觀戰中" : "尚未配對");
     const char *turn = "等待開始";
     if (ui->view.state == CLIENT_COPY_FINISHED)
         turn = "棋局結束";
@@ -193,10 +275,7 @@ static void click_board(GtkGestureClick *gesture, int presses, double x, double 
     ui->can_move = FALSE;
     gtk_label_set_text(GTK_LABEL(ui->status), "正在送出落子…");
     gtk_widget_queue_draw(ui->board);
-    Move *move = g_new0(Move, 1);
-    move->row = row;
-    move->col = col;
-    g_async_queue_push(ui->moves, move);
+    queue_command(ui,3,row,col);
 }
 
 static void connect_game(GtkWidget *widget, gpointer data)
@@ -207,6 +286,7 @@ static void connect_game(GtkWidget *widget, gpointer data)
         return;
     const char *address = gtk_editable_get_text(GTK_EDITABLE(ui->address));
     const char *name = gtk_editable_get_text(GTK_EDITABLE(ui->name));
+    const char *password = gtk_editable_get_text(GTK_EDITABLE(ui->password));
     GInetAddress *ip = g_inet_address_new_from_string(address);
     gboolean valid_ip = ip && g_inet_address_get_family(ip) == G_SOCKET_FAMILY_IPV4;
     g_clear_object(&ip);
@@ -218,10 +298,15 @@ static void connect_game(GtkWidget *widget, gpointer data)
         gtk_label_set_text(GTK_LABEL(ui->status), "玩家名稱需為 1–63 bytes不能包含空白");
         return;
     }
+    if (!*password || strlen(password)>63 || strpbrk(password," \t\r\n\v\f")) {
+        gtk_label_set_text(GTK_LABEL(ui->status),"密碼需為 1-63 bytes，不能包含空白");return;
+    }
+    ui->password_text=g_strdup(password);
     ui->server_address = g_strdup(address);
     ui->username = g_strdup(name);
     gtk_widget_set_sensitive(ui->address, FALSE);
     gtk_widget_set_sensitive(ui->name, FALSE);
+    gtk_widget_set_sensitive(ui->password,FALSE);
     gtk_widget_set_sensitive(ui->connect_button, FALSE);
     gtk_button_set_label(GTK_BUTTON(ui->connect_button), "已開始連線");
     gtk_label_set_text(GTK_LABEL(ui->status), "正在連線");
@@ -237,9 +322,7 @@ static gboolean close_window(GtkWindow *window, gpointer data)
     if (ui->fd >= 0)
         shutdown(ui->fd, SHUT_RDWR);
     g_mutex_unlock(&ui->socket_lock);
-    Move *stop = g_new0(Move, 1);
-    stop->cancel = TRUE;
-    g_async_queue_push(ui->moves, stop);
+    queue_command(ui,0,0,0);
     return FALSE;
 }
 
@@ -273,11 +356,12 @@ static void activate(GtkApplication *application, gpointer data)
     //gtk_box_append(GTK_BOX(root), make_label("連線對弈 · 點選棋盤落子", "dim-label"));
     GtkWidget *connection = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_append(GTK_BOX(root), connection);
-    GtkWidget *fields[2];
+    GtkWidget *fields[3];
     fields[0] = ui->address = gtk_entry_new();
     fields[1] = ui->name = gtk_entry_new();
-    const char *titles[] = { "伺服器 IPv4", "玩家名稱" };
-    for (int i = 0; i < 2; i++) {
+    fields[2] = ui->password = gtk_password_entry_new();
+    const char *titles[] = { "伺服器 IPv4", "帳號", "密碼" };
+    for (int i = 0; i < 3; i++) {
         GtkWidget *field = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
         gtk_widget_set_hexpand(field, TRUE);
         gtk_box_append(GTK_BOX(field), make_label(titles[i], "dim-label"));
@@ -302,6 +386,41 @@ static void activate(GtkApplication *application, gpointer data)
     gtk_box_append(GTK_BOX(summary), ui->player);
     gtk_box_append(GTK_BOX(summary), ui->turn);
     gtk_box_append(GTK_BOX(root), summary);
+    ui->lobby=gtk_box_new(GTK_ORIENTATION_VERTICAL,6);
+    gtk_box_append(GTK_BOX(root),ui->lobby);
+    gtk_box_append(GTK_BOX(ui->lobby),make_label("進行中的比賽（編號：黑方 vs 白方）",NULL));
+    ui->games_label=make_label("目前沒有進行中的比賽",NULL);
+    gtk_box_append(GTK_BOX(ui->lobby),ui->games_label);
+    GtkWidget *actions=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8);
+    gtk_box_append(GTK_BOX(ui->lobby),actions);
+    ui->match_button=gtk_button_new_with_label("開始配對");
+    gtk_box_append(GTK_BOX(actions),ui->match_button);
+    g_signal_connect(ui->match_button,"clicked",G_CALLBACK(start_match),ui);
+    ui->game_id_entry=gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ui->game_id_entry),"觀戰比賽編號");
+    gtk_widget_set_hexpand(ui->game_id_entry,TRUE);
+    gtk_box_append(GTK_BOX(actions),ui->game_id_entry);
+    ui->watch_button=gtk_button_new_with_label("加入觀戰");
+    gtk_box_append(GTK_BOX(actions),ui->watch_button);
+    g_signal_connect(ui->watch_button,"clicked",G_CALLBACK(start_watch),ui);
+    gtk_widget_set_visible(ui->lobby,FALSE);
+    ui->bet_box=gtk_box_new(GTK_ORIENTATION_VERTICAL,6);
+    gtk_box_append(GTK_BOX(root),ui->bet_box);
+    ui->odds_label=make_label("尚未收到賠率",NULL);
+    gtk_box_append(GTK_BOX(ui->bet_box),ui->odds_label);
+    GtkWidget *bet_row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8);
+    gtk_box_append(GTK_BOX(ui->bet_box),bet_row);
+    const char *sides[]={"黑方","白方",NULL};
+    ui->bet_side=gtk_drop_down_new_from_strings(sides);
+    gtk_box_append(GTK_BOX(bet_row),ui->bet_side);
+    ui->bet_amount=gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ui->bet_amount),"下注籌碼");
+    gtk_widget_set_hexpand(ui->bet_amount,TRUE);
+    gtk_box_append(GTK_BOX(bet_row),ui->bet_amount);
+    ui->bet_button=gtk_button_new_with_label("下注");
+    gtk_box_append(GTK_BOX(bet_row),ui->bet_button);
+    g_signal_connect(ui->bet_button,"clicked",G_CALLBACK(place_bet),ui);
+    gtk_widget_set_visible(ui->bet_box,FALSE);
     ui->board = gtk_drawing_area_new();
     gtk_widget_set_hexpand(ui->board, TRUE);
     gtk_widget_set_vexpand(ui->board, TRUE);
@@ -313,10 +432,14 @@ static void activate(GtkApplication *application, gpointer data)
     g_signal_connect(click, "released", G_CALLBACK(click_board), ui);
     gtk_widget_add_controller(ui->board, GTK_EVENT_CONTROLLER(click));
     gtk_box_append(GTK_BOX(root), ui->board);
-    ui->status = make_label("輸入玩家名稱並連線，等待另一位玩家加入。", NULL);
+    ui->status = make_label("請輸入帳號密碼登入，再選擇配對或觀戰。", NULL);
     gtk_label_set_wrap(GTK_LABEL(ui->status), TRUE);
     gtk_label_set_lines(GTK_LABEL(ui->status), 2);
     gtk_box_append(GTK_BOX(root), ui->status);
+    ui->return_button=gtk_button_new_with_label("返回主畫面（重新登入）");
+    gtk_box_append(GTK_BOX(root),ui->return_button);
+    g_signal_connect(ui->return_button,"clicked",G_CALLBACK(return_to_lobby),ui);
+    gtk_widget_set_visible(ui->return_button,FALSE);
     gtk_box_append(GTK_BOX(root), make_label("圓點表示可落子位置 ", "dim-label"));
     ui->timer = g_timeout_add(30, refresh, ui);
     gtk_window_present(GTK_WINDOW(ui->window));
@@ -343,5 +466,6 @@ int client_copy_ui_run(const char *address)
     g_mutex_clear(&ui.socket_lock);
     g_free(ui.server_address);
     g_free(ui.username);
+    g_free(ui.password_text);
     return result;
 }

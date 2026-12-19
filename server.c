@@ -968,8 +968,18 @@ int main(void)
                         }
                         break;
                     }
+                    else if (mode == 2) {
+                        if (fields != 2) {
+                            send_text(c->fd, "9 5\n");
+                        } else {
+                            reap_games(games);
+                            if (send_game_list(c->fd, games) < 0)
+                                pending_close(c);
+                        }
+                        continue;
+                    }
 
-                    if (mode != 0) {
+                    else if (mode != 0) {
                         send_text(c->fd, "9 5\n");
                         continue;
                     }

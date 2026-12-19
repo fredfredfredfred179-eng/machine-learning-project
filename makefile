@@ -16,7 +16,7 @@ GLIB_LIBS := $(shell $(PKG_CONFIG) --libs glib-2.0)
 
 CLIENT_COPY_SOURCES = client_copy.c client_copy_ui.c client_copy_message.c
 CLIENT_COPY_HEADERS = client_copy_ui.h client_copy_message.h
-REGRESSION_TESTS = tests/server_result_test tests/client_copy_result_test tests/client_copy_login_test
+REGRESSION_TESTS = tests/server_result_test tests/client_copy_result_test tests/client_copy_login_test tests/client_lobby_test
 
 .PHONY: all clean check-gtk test-regressions
 
@@ -41,7 +41,7 @@ client_copy: $(CLIENT_COPY_SOURCES) $(CLIENT_COPY_HEADERS) | check-gtk
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(GTK_CFLAGS) -o $@ $(CLIENT_COPY_SOURCES) ../libunp.a $(GTK_LIBS) -lpthread
 
 tests/server_result_test: tests/server_result_test.c server.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(GLIB_CFLAGS) $(MYSQL_CFLAGS) -o $@ $< ../libunp.a $(GLIB_LIBS) $(MYSQL_LIBS) -lpthread -Wl,--wrap=mysql_init,--wrap=mysql_real_connect,--wrap=mysql_ping,--wrap=mysql_close,--wrap=mysql_query,--wrap=mysql_affected_rows,--wrap=mysql_store_result,--wrap=mysql_fetch_row,--wrap=mysql_free_result
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(GLIB_CFLAGS) $(MYSQL_CFLAGS) -o $@ $< ../libunp.a $(GLIB_LIBS) $(MYSQL_LIBS) -lpthread -Wl,--wrap=mysql_init,--wrap=mysql_real_connect,--wrap=mysql_ping,--wrap=mysql_close,--wrap=mysql_query,--wrap=mysql_affected_rows,--wrap=mysql_store_result,--wrap=mysql_fetch_row,--wrap=mysql_free_result,--wrap=mysql_real_escape_string,--wrap=mysql_num_rows,--wrap=Bind
 
 tests/client_copy_result_test: tests/client_copy_result_test.c client_copy_message.c client_copy_message.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(GLIB_CFLAGS) -o $@ tests/client_copy_result_test.c client_copy_message.c ../libunp.a $(GLIB_LIBS) -lpthread
@@ -49,10 +49,14 @@ tests/client_copy_result_test: tests/client_copy_result_test.c client_copy_messa
 tests/client_copy_login_test: tests/client_copy_login_test.c client_copy_ui.c client_copy_message.c $(CLIENT_COPY_HEADERS) | check-gtk
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(GTK_CFLAGS) -o $@ tests/client_copy_login_test.c client_copy_message.c ../libunp.a $(GTK_LIBS) -lpthread -Wl,--wrap=client_copy_message_connect
 
+tests/client_lobby_test: tests/client_lobby_test.c client.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(GLIB_CFLAGS) -o $@ $< ../libunp.a $(GLIB_LIBS) -lpthread
+
 test-regressions: $(REGRESSION_TESTS)
 	./tests/server_result_test
 	./tests/client_copy_result_test
 	./tests/client_copy_login_test
+	./tests/client_lobby_test
 
 clean:
 	rm -f server client client_copy *.o $(REGRESSION_TESTS)

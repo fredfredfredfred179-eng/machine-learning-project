@@ -127,6 +127,22 @@ static int board(int fd, ClientCopyView *v)
     return 0;
 }
 
+static int read_game_list(int fd, ClientCopyView *view)
+{
+    char text[512], black[64], white[64];
+    int id;
+    view->games[0] = 0;
+    for (;;) {
+        if (line(fd, text, sizeof(text))) return -1;
+        if (!strcmp(text, "12\n")) return 0;
+        if (sscanf(text, "11 %d %63s %63s", &id, black, white) != 3) return -1;
+        size_t used = strlen(view->games);
+        if (used + 140 < sizeof(view->games))
+            snprintf(view->games + used, sizeof(view->games) - used,
+                     "%d: %s vs %s\n", id, black, white);
+    }
+}
+
 int client_copy_message_session(int fd, const char *name, const char *password,
                                 ClientCopyUpdate cb, ClientCopyNextCommand next, void *ctx)
 {
@@ -148,27 +164,23 @@ int client_copy_message_session(int fd, const char *name, const char *password,
     }
 
     v.state = CLIENT_COPY_LOBBY;
+    v.games_loading = 1;
     publish(&v, cb, ctx, "登入成功，正在讀取比賽清單");
-    for (;;) {
-        int id;
-        char black[64], white[64];
-        if (line(fd, s, sizeof(s)))
-            goto fail;
-        if (!strcmp(s, "12\n"))
-            break;
-        if (sscanf(s, "11 %d %63s %63s", &id, black, white) != 3)
-            goto fail;
-        size_t used = strlen(v.games);
-        if (used + 140 < sizeof(v.games))
-            snprintf(v.games + used, sizeof(v.games) - used,
-                     "%d: %s vs %s\n", id, black, white);
-    }
+    if (read_game_list(fd, &v)) goto fail;
+    v.games_loading = 0;
     publish(&v, cb, ctx, "請選擇配對或觀戰");
 
     for (;;) {
         ClientCopyCommand cmd;
         while (next(&cmd, ctx)) {
-            if (mode == 0 && cmd.type == 1) {
+            if (mode == 0 && cmd.type == 5) {
+                v.games_loading = 1;
+                publish(&v, cb, ctx, "正在刷新房間清單");
+                if (sendmsg_line(fd, "10 2\n") || read_game_list(fd, &v))
+                    goto fail;
+                v.games_loading = 0;
+                publish(&v, cb, ctx, "房間清單已更新");
+            } else if (mode == 0 && cmd.type == 1) {
                 if (sendmsg_line(fd, "10 0\n"))
                     goto fail;
                 mode = 1;

@@ -15,7 +15,7 @@ typedef struct {
 typedef struct {
     GtkApplication *application;
     GtkWidget *window, *address, *name, *password, *connect_button;
-    GtkWidget *lobby, *games_label, *game_id_entry, *match_button, *watch_button;
+    GtkWidget *lobby, *games_label, *game_id_entry, *match_button, *watch_button, *refresh_button;
     GtkWidget *bet_box, *bet_amount, *bet_side, *bet_button, *odds_label, *coins_label;
     GtkWidget *return_button;
     GtkWidget *board, *score, *player, *turn, *status;
@@ -58,14 +58,17 @@ static void start_match(GtkButton *button, gpointer data)
 {
     (void)button;
     ClientUi *ui=data;
+    if (ui->view.state != CLIENT_COPY_LOBBY || ui->view.games_loading) return;
     queue_command(ui,1,0,0);
     gtk_widget_set_sensitive(ui->match_button,FALSE);
     gtk_widget_set_sensitive(ui->watch_button,FALSE);
+    gtk_widget_set_sensitive(ui->refresh_button,FALSE);
 }
 static void start_watch(GtkButton *button, gpointer data)
 {
     (void)button;
     ClientUi *ui=data;
+    if (ui->view.state != CLIENT_COPY_LOBBY || ui->view.games_loading) return;
     const char *text=gtk_editable_get_text(GTK_EDITABLE(ui->game_id_entry));
     char *end=NULL;long id=strtol(text,&end,10);
     if (!*text || *end || id<1 || id>2147483647L) {
@@ -74,6 +77,19 @@ static void start_watch(GtkButton *button, gpointer data)
     queue_command(ui,2,(int)id,0);
     gtk_widget_set_sensitive(ui->match_button,FALSE);
     gtk_widget_set_sensitive(ui->watch_button,FALSE);
+    gtk_widget_set_sensitive(ui->refresh_button,FALSE);
+}
+static void refresh_games(GtkButton *button, gpointer data)
+{
+    ClientUi *ui = data;
+    if (ui->view.state != CLIENT_COPY_LOBBY || ui->view.games_loading ||
+        !gtk_widget_get_sensitive(GTK_WIDGET(button))) return;
+    ui->view.games_loading = 1;
+    gtk_widget_set_sensitive(ui->refresh_button, FALSE);
+    gtk_widget_set_sensitive(ui->match_button, FALSE);
+    gtk_widget_set_sensitive(ui->watch_button, FALSE);
+    gtk_label_set_text(GTK_LABEL(ui->status), "正在刷新房間清單");
+    queue_command(ui, 5, 0, 0);
 }
 static void place_bet(GtkButton *button, gpointer data)
 {
@@ -251,8 +267,10 @@ static gboolean refresh(gpointer data)
     gboolean lobby=ui->view.state==CLIENT_COPY_LOBBY;
     gtk_widget_set_visible(ui->lobby,lobby);
     gtk_label_set_text(GTK_LABEL(ui->games_label),ui->view.games[0]?ui->view.games:"目前沒有進行中的比賽");
-    gtk_widget_set_sensitive(ui->match_button,lobby);
-    gtk_widget_set_sensitive(ui->watch_button,lobby);
+    gboolean can_choose = lobby && !ui->view.games_loading;
+    gtk_widget_set_sensitive(ui->match_button,can_choose);
+    gtk_widget_set_sensitive(ui->watch_button,can_choose);
+    gtk_widget_set_sensitive(ui->refresh_button,can_choose);
     gboolean spectator=ui->view.state==CLIENT_COPY_SPECTATING;
     gtk_widget_set_visible(ui->bet_box,spectator);
     gtk_widget_set_sensitive(ui->bet_button,spectator && ui->view.betting_open && !ui->view.has_bet);
@@ -424,7 +442,14 @@ static void activate(GtkApplication *application, gpointer data)
     gtk_box_append(GTK_BOX(root), summary);
     ui->lobby=gtk_box_new(GTK_ORIENTATION_VERTICAL,6);
     gtk_box_append(GTK_BOX(root),ui->lobby);
-    gtk_box_append(GTK_BOX(ui->lobby),make_label("進行中的比賽（編號：黑方 vs 白方）",NULL));
+    GtkWidget *lobby_heading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *games_title = make_label("進行中的比賽（編號：黑方 vs 白方）", NULL);
+    gtk_widget_set_hexpand(games_title, TRUE);
+    gtk_box_append(GTK_BOX(lobby_heading), games_title);
+    ui->refresh_button = gtk_button_new_with_label("刷新房間清單");
+    gtk_box_append(GTK_BOX(lobby_heading), ui->refresh_button);
+    g_signal_connect(ui->refresh_button, "clicked", G_CALLBACK(refresh_games), ui);
+    gtk_box_append(GTK_BOX(ui->lobby), lobby_heading);
     ui->games_label=make_label("目前沒有進行中的比賽",NULL);
     gtk_box_append(GTK_BOX(ui->lobby),ui->games_label);
     GtkWidget *actions=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8);

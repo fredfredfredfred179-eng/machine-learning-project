@@ -744,6 +744,21 @@ void spectator_loop(int expected_game_id)
             continue;
         }
 
+        if(cmd == 23)
+        {
+            int coins;
+            if(sscanf(buf, "%*d %d", &coins) != 1)
+            {
+                printf("Invalid balance message: %s", buf);
+                continue;
+            }
+            if(coins >= 0)
+                printf("Current coins: %d\n", coins);
+            else
+                printf("Current coins unavailable.\n");
+            continue;
+        }
+
         /*
          * 下注結算：
          *

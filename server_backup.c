@@ -187,50 +187,70 @@ static int db_get_coins(const char *username)
     return coins;
 }
 
-/* Returns 0 on success, 1 if coins are insufficient, -1 on SQL failure. */
-static int db_take_bet(int game_id, const char *bettor, int target, int amount)
+/* Create the parent row before any bet_history INSERT. */
+static int db_create_game(const char *black, const char *white)
 {
     char sql[512];
+    if ((conn == NULL || mysql_ping(conn) != 0) && db_init() != 0)
+        return -1;
+    if (!safe_name(black) || !safe_name(white)) return -1;
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO game_history(black_player,white_player) VALUES('%s','%s')",
+             black, white);
+    if (mysql_query(conn, sql) != 0) {
+        fprintf(stderr, "[GAME-DB] create game: %s\n", mysql_error(conn));
+        return -1;
+    }
+    unsigned long long id = mysql_insert_id(conn);
+    if (id == 0 || id > 2147483647ULL) return -1;
+    return (int)id;
+}
+
+static int db_finish_game(int game_id, int black, int white)
+{
+    char sql[512];
+    const char *winner = black > white ? "black" : black < white ? "white" : "draw";
+    if ((conn == NULL || mysql_ping(conn) != 0) && db_init() != 0)
+        return -1;
+    snprintf(sql, sizeof(sql),
+             "UPDATE game_history SET black_score=%d,white_score=%d,"
+             "winner='%s',finished_at=CURRENT_TIMESTAMP WHERE game_id=%d",
+             black, white, winner, game_id);
+    if (mysql_query(conn, sql) != 0) {
+        fprintf(stderr, "[GAME-DB] finish game: %s\n", mysql_error(conn));
+        return -1;
+    }
+    return mysql_affected_rows(conn) == 1 ? 0 : -1;
+}
+
+static int db_take_bet(int game_id, const char *bettor, int target, int amount)
+{
+    if(conn == NULL || mysql_ping(conn) != 0)
+    db_init();
+    char sql[512];
     const char *side = target == BET_BLACK ? "black" : "white";
-    if ((conn == NULL || mysql_ping(conn) != 0) && db_init() != 0) {
-        fprintf(stderr, "[BET-DB] game=%d user=%s: cannot connect to MySQL\n", game_id, bettor);
-        return -1;
-    }
-    if (mysql_query(conn, "START TRANSACTION") != 0) {
-        fprintf(stderr, "[BET-DB] START TRANSACTION: %s\n", mysql_error(conn));
-        return -1;
-    }
+    if (mysql_query(conn, "START TRANSACTION") != 0) return -1;
     snprintf(sql, sizeof(sql),
              "UPDATE players SET coins=coins-%d WHERE username='%s' AND coins>=%d",
              amount, bettor, amount);
-    if (mysql_query(conn, sql) != 0) {
-        fprintf(stderr, "[BET-DB] UPDATE players: %s\n", mysql_error(conn));
-        goto failed;
-    }
-    if (mysql_affected_rows(conn) != 1) {
-        int coins = db_get_coins(bettor);
-        fprintf(stderr, "[BET-DB] no eligible balance: game=%d user=%s amount=%d coins=%d\n",
-                game_id, bettor, amount, coins);
+    if (mysql_query(conn, sql) != 0 || mysql_affected_rows(conn) != 1) {
         mysql_query(conn, "ROLLBACK");
-        return coins >= 0 && coins < amount ? 1 : -1;
+        return -1;
     }
     snprintf(sql, sizeof(sql),
              "INSERT INTO bet_history(game_id,bettor,target,bet_amount,payout) "
              "VALUES(%d,'%s','%s',%d,0)", game_id, bettor, side, amount);
     if (mysql_query(conn, sql) != 0) {
-        fprintf(stderr, "[BET-DB] INSERT bet_history: error=%u %s\n",
-                mysql_errno(conn), mysql_error(conn));
-        goto failed;
+        mysql_query(conn, "ROLLBACK");
+        return -1;
     }
     if (mysql_query(conn, "COMMIT") != 0) {
-        fprintf(stderr, "[BET-DB] COMMIT: %s\n", mysql_error(conn));
-        goto failed;
+        mysql_query(conn, "ROLLBACK");
+        return -1;
     }
     return 0;
-failed:
-    mysql_query(conn, "ROLLBACK");
-    return -1;
 }
+
 static int db_pay_bet(int game_id, const char *bettor, int payout)
 {
     if(conn == NULL || mysql_ping(conn) != 0)
@@ -472,11 +492,7 @@ static void handle_bet(Game *g, int index, const char *line)
         send_ack(s->player.fd, ACK_BET_CLOSED);
         return;
     }
-    int bet_result = db_take_bet(g->game_id, s->player.username, target, amount);
-    if (bet_result != 0) {
-        fprintf(stderr, "[BET] rejected game=%d user=%s side=%d amount=%d reason=%s\n",
-                g->game_id, s->player.username, target, amount,
-                bet_result == 1 ? "insufficient coins" : "database failure");
+    if (db_take_bet(g->game_id, s->player.username, target, amount) != 0) {
         send_ack(s->player.fd, ACK_NO_COINS);
         return;
     }
@@ -614,6 +630,8 @@ static void game_process(int ipc_fd, int game_id, Player p1, Player p2)
         if (winner == BET_BLACK) db_result(g.black.username, g.white.username);
         else if (winner == BET_WHITE) db_result(g.white.username, g.black.username);
         settle_bets(&g, winner);
+        if (db_finish_game(g.game_id, black, white) != 0)
+            fprintf(stderr, "[GAME-DB] failed to save result game=%d\n", g.game_id);
         n = snprintf(result, sizeof(result), "7 %d %d\n", black, white);
         Writen(g.black.fd, result, (size_t)n);
         Writen(g.white.fd, result, (size_t)n);
@@ -772,7 +790,7 @@ int main(void)
 {
     int listenfd;
     int waiting = 0;
-    int next_game_id = 1;
+
     Player waiting_player;
     ActiveGame games[MAX_GAMES];
     PendingClient clients[MAX_PENDING_CLIENTS];
@@ -945,7 +963,7 @@ int main(void)
                         }
                     } else {
                         int sv[2], slot;
-                        int this_game_id = next_game_id;
+                        int this_game_id;
                         Player p1 = waiting_player;
                         Player p2 = player;
                         pid_t pid;
@@ -961,6 +979,16 @@ int main(void)
                             send_text(p2.fd, "9 5\n");
                             close(p1.fd);
                             close(p2.fd);
+                            break;
+                        }
+
+                        this_game_id = db_create_game(p1.username, p2.username);
+                        if (this_game_id < 0) {
+                            fprintf(stderr, "[GAME-DB] could not create game record\n");
+                            close(sv[0]); close(sv[1]);
+                            send_text(p1.fd, "9 5\n");
+                            send_text(p2.fd, "9 5\n");
+                            close(p1.fd); close(p2.fd);
                             break;
                         }
 
@@ -983,7 +1011,7 @@ int main(void)
                                     close(clients[j].fd);
                             for (j = 0; j < MAX_GAMES; ++j)
                                 if (games[j].active) close(games[j].ipc_fd);
-                            //db_close();
+                            conn = NULL;
                             game_process(sv[1], this_game_id, p1, p2);
                         }
 
@@ -998,7 +1026,7 @@ int main(void)
                                  sizeof(games[slot].black), "%s", p1.username);
                         snprintf(games[slot].white,
                                  sizeof(games[slot].white), "%s", p2.username);
-                        next_game_id++;
+
 
                         printf("[MATCH] game=%d %s vs %s\n",
                                this_game_id, p1.username, p2.username);

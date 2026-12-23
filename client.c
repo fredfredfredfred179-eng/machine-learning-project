@@ -46,14 +46,32 @@ int login(char *name){
 }
 
 
+static int read_lobby_games(void)
+{
+    char line[512], black[64], white[64];
+    int id, count = 0;
+    printf("Available games:\n");
+    for (;;) {
+        if (readline(confd, line, sizeof(line)) <= 0) return -1;
+        if (!strcmp(line, "12\n")) break;
+        if (sscanf(line, "11 %d %63s %63s", &id, black, white) != 3) return -1;
+        printf("  %d: %s (black) vs %s (white)\n", id, black, white);
+        count++;
+    }
+    if (!count) printf("  No active games.\n");
+    return 0;
+}
+
 int enter_lobby(int *watch_game_id)
 {
     char buf[128];
 
     printf("Login success\n");
+    if (read_lobby_games() < 0) return MODE_ERROR;
     printf("\nAvailable commands:\n");
     printf("  10 0          Join matchmaking queue\n");
     printf("  10 1 game_id  Watch a running game\n");
+    printf("  10 2          Refresh available games\n");
 
     while(1)
     {
@@ -93,6 +111,16 @@ int enter_lobby(int *watch_game_id)
                 "'10 1 game_id' to watch.\n"
             );
 
+            continue;
+        }
+
+        if (mode == 2) {
+            if (fields != 2) {
+                printf("Correct format: 10 2\n");
+                continue;
+            }
+            if (writen(confd, "10 2\n", 5) != 5 || read_lobby_games() < 0)
+                return MODE_ERROR;
             continue;
         }
 
@@ -741,6 +769,21 @@ void spectator_loop(int expected_game_id)
                 white_pool
             );
 
+            continue;
+        }
+
+        if(cmd == 23)
+        {
+            int coins;
+            if(sscanf(buf, "%*d %d", &coins) != 1)
+            {
+                printf("Invalid balance message: %s", buf);
+                continue;
+            }
+            if(coins >= 0)
+                printf("Current coins: %d\n", coins);
+            else
+                printf("Current coins unavailable.\n");
             continue;
         }
 

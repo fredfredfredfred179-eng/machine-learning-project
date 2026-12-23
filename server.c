@@ -40,6 +40,7 @@
  * 13 <game_id> <black> <white>    spectator joined
  * 21 <black_odds> <white_odds> <black_pool> <white_pool>
  * 22 <payout> <coins>             bet settlement
+ * 23 <coins>                      current spectator balance (-1 if unavailable)
  * 24                              betting closed
  */
 
@@ -109,6 +110,9 @@ static void db_close(void)
     }
 }
 
+int compare(Player p1,Player p2){
+    return p1.fd==p2.fd&&(strcmp(p1.username,p2.username)==0);
+}
 static int db_init(void)
 {
     db_close();
@@ -173,8 +177,8 @@ static int db_login(const char *username, const char *password)
 
 static int db_get_coins(const char *username)
 {
-    if(conn == NULL || mysql_ping(conn) != 0)
-    db_init();
+    if ((conn == NULL || mysql_ping(conn) != 0) && db_init() != 0)
+        return -1;
     char sql[256];
     MYSQL_RES *res;
     MYSQL_ROW row;
@@ -206,10 +210,11 @@ static int db_create_game(const char *black, const char *white)
     return (int)id;
 }
 
-static int db_finish_game(int game_id, int black, int white)
+static int db_finish_game(int game_id, int black, int white, int winner_side)
 {
     char sql[512];
-    const char *winner = black > white ? "black" : black < white ? "white" : "draw";
+    const char *winner = winner_side == BET_BLACK ? "black" :
+                         winner_side == BET_WHITE ? "white" : "draw";
     if ((conn == NULL || mysql_ping(conn) != 0) && db_init() != 0)
         return -1;
     snprintf(sql, sizeof(sql),
@@ -449,6 +454,13 @@ static void send_odds(Game *g, int fd)
     Writen(fd, buf, (size_t)n);
 }
 
+static void send_coins(const Player *player)
+{
+    char msg[64];
+    int n = snprintf(msg, sizeof(msg), "23 %d\n", db_get_coins(player->username));
+    Writen(player->fd, msg, (size_t)n);
+}
+
 static void broadcast_odds(Game *g)
 {
     int i;
@@ -470,6 +482,7 @@ static int add_spectator(Game *g, Player p)
     Writen(p.fd, msg, (size_t)n);
     send_board_one(g, p.fd);
     send_odds(g, p.fd);
+    send_coins(&p);
     return 0;
 }
 
@@ -502,6 +515,7 @@ static void handle_bet(Game *g, int index, const char *line)
     if (target == BET_BLACK) g->black_pool += amount;
     else g->white_pool += amount;
     send_ack(s->player.fd, ACK_OK);
+    send_coins(&s->player);
     broadcast_odds(g);
 }
 
@@ -524,6 +538,11 @@ static void settle_bets(Game *g, int winner)
         n = snprintf(msg, sizeof(msg), "22 %d %d\n", s->payout, coins);
         Writen(s->player.fd, msg, (size_t)n);
     }
+}
+void send_not_move(int fd,int turn){
+    char msg[256]={0};
+    sprintf(msg,"3 %d\n",turn);
+    Writen(fd,msg,strlen(msg));
 }
 
 static int process_player_line(Game *g, Player *current, const char *line)
@@ -550,6 +569,7 @@ static int process_player_line(Game *g, Player *current, const char *line)
 static void game_process(int ipc_fd, int game_id, Player p1, Player p2)
 {
     Game g;
+    Player *discon=NULL;
     int running = 1;
     init_game(&g, game_id, p1, p2);
     db_init(); 
@@ -600,21 +620,24 @@ static void game_process(int ipc_fd, int game_id, Player p1, Player p2)
             Player *other = g.turn == MARK_X ? &g.white : &g.black;
             if (FD_ISSET(other->fd, &rfds)) {
                 char line[256];
-                if (Readline(other->fd, line, sizeof(line)) <= 0) running = 0;
+                if (Readline(other->fd, line, sizeof(line)) <= 0)  {running = 0;discon=other;}
                 else send_ack(other->fd, ACK_NOT_YOUR_TURN);
             }
             if (running && FD_ISSET(current->fd, &rfds)) {
                 char line[256];
                 if (Readline(current->fd, line, sizeof(line)) <= 0 ||
-                    process_player_line(&g, current, line) < 0) running = 0;
+                    process_player_line(&g, current, line) < 0) {running = 0;discon=current;}
             }
         }
         while (running && !can_move(&g, g.turn)) {
             ++g.pass_count;
+            send_not_move(p1.fd,g.turn);
+            send_not_move(p2.fd,g.turn);
             if (g.pass_count >= 2) { running = 0; break; }
             g.turn = -g.turn;
         }
         if (running && !can_move(&g, MARK_X) && !can_move(&g, MARK_O)) running = 0;
+        
     }
 
     g.betting_open = 0;
@@ -626,13 +649,18 @@ static void game_process(int ipc_fd, int game_id, Player p1, Player p2)
         char result[64];
         int n;
         count_piece(&g, &black, &white);
-        winner = black > white ? BET_BLACK : (white > black ? BET_WHITE : 0);
-        if (winner == BET_BLACK) db_result(g.black.username, g.white.username);
-        else if (winner == BET_WHITE) db_result(g.white.username, g.black.username);
+        if (discon == NULL)
+            winner = black > white ? BET_BLACK : (white > black ? BET_WHITE : 0);
+        else
+            winner = discon == &g.black ? BET_WHITE : BET_BLACK;
+        if (winner == BET_BLACK) 
+            db_result(g.black.username, g.white.username);
+        else if (winner == BET_WHITE) 
+            db_result(g.white.username, g.black.username);
         settle_bets(&g, winner);
-        if (db_finish_game(g.game_id, black, white) != 0)
+        if (db_finish_game(g.game_id, black, white, winner) != 0)
             fprintf(stderr, "[GAME-DB] failed to save result game=%d\n", g.game_id);
-        n = snprintf(result, sizeof(result), "7 %d %d\n", black, white);
+        n = snprintf(result, sizeof(result), "7 %d %d %d\n", black, white,winner);
         Writen(g.black.fd, result, (size_t)n);
         Writen(g.white.fd, result, (size_t)n);
         for (int i = 0; i < g.spectator_count; ++i)
@@ -940,8 +968,18 @@ int main(void)
                         }
                         break;
                     }
+                    else if (mode == 2) {
+                        if (fields != 2) {
+                            send_text(c->fd, "9 5\n");
+                        } else {
+                            reap_games(games);
+                            if (send_game_list(c->fd, games) < 0)
+                                pending_close(c);
+                        }
+                        continue;
+                    }
 
-                    if (mode != 0) {
+                    else if (mode != 0) {
                         send_text(c->fd, "9 5\n");
                         continue;
                     }
